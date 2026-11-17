@@ -1,0 +1,19 @@
+{
+  "name": "pizza-maker-p2",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Playable TypeScript game - Pizza Maker: Order Ticket route (BP SE Academy Project 2)",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check:boot": "tsc -p tsconfig.json --noEmit",
+    "check:rules": "npm run build && node --test tests/*.test.mjs",
+    "check:browser": "node tools/check-browser.mjs",
+    "start": "npm run build && node tools/server.mjs",
+    "serve": "node tools/server.mjs",
+    "test": "npm run check:boot && npm run build && node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0"
+  }
+}
