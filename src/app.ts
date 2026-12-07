@@ -6,14 +6,16 @@
  * run identifiers. The rules stay untouched by all three.
  */
 
-import { requestConfig, type ApiFailure } from './api.js';
+import { requestConfig, requestHint, requestVerdict, type ApiFailure } from './api.js';
 import { GENRE } from './genre.js';
 import {
   asRunId,
   checkInvariants,
+  type ChosenAnswer,
   type GameAction,
   type GameConfig,
   type GameState,
+  type QuestionId,
   type RunId,
 } from './models.js';
 import { evaluate, initialState } from './rules.js';
@@ -109,6 +111,8 @@ function titleFor(failure: ApiFailure): string {
       return 'The kitchen sent something unreadable.';
     case 'unexpected-definition':
       return 'The ticket did not look like a ticket.';
+    case 'timeout':
+      return 'The kitchen took too long to answer.';
   }
 }
 
@@ -152,9 +156,11 @@ function dispatch(action: GameAction): void {
   if (session === null) return;
 
   const before = session.state;
-  const result = evaluate(session.config, before, action);
+  const activeConfig = session.config;
+  const runId = session.runId;
+  const result = evaluate(activeConfig, before, action);
 
-  const broken = checkInvariants(session.config, result.state);
+  const broken = checkInvariants(activeConfig, result.state);
   if (broken.length > 0) {
     banner(shell, `Rule bug: ${broken.join('; ')}`, 'bad');
   }
@@ -177,6 +183,56 @@ function dispatch(action: GameAction): void {
     after: snapshot(result.state),
     at: new Date().toISOString(),
   });
+
+  if (result.status !== 'accepted') return;
+
+  // The two round trips: accepting the request only opens it; here is where
+  // the network call actually happens, and its result is fed back in as its
+  // own action once it arrives.
+  if (action.type === 'request-hint') {
+    void confirmHint(activeConfig, runId, action.question);
+  }
+  if (action.type === 'bake') {
+    void confirmBake(activeConfig, runId, result.state.answers);
+  }
+}
+
+/**
+ * Asks the server for the hint, then applies whatever it said. If the run has
+ * moved on by the time the reply arrives - a restart, a new customer - the
+ * reply is simply discarded rather than applied to a state it no longer
+ * belongs to.
+ */
+async function confirmHint(usedConfig: GameConfig, runId: RunId, question: QuestionId): Promise<void> {
+  const result = await requestHint(GENRE.hintEndpoint, usedConfig.ticketIndex, question);
+
+  if (session === null || session.runId !== runId) return;
+
+  dispatch({
+    type: 'hint-resolved',
+    question,
+    ingredient: result.ok ? result.value : null,
+  });
+}
+
+/**
+ * Submits the order for scoring, then applies the verdict or the failure
+ * fallback. Discarded the same way as a stale hint reply.
+ */
+async function confirmBake(
+  usedConfig: GameConfig,
+  runId: RunId,
+  answers: readonly ChosenAnswer[],
+): Promise<void> {
+  const result = await requestVerdict(GENRE.bakeEndpoint, usedConfig.ticketIndex, answers);
+
+  if (session === null || session.runId !== runId) return;
+
+  if (result.ok) {
+    dispatch({ type: 'verdict-received', verdict: result.value });
+  } else {
+    dispatch({ type: 'bake-failed' });
+  }
 }
 
 /** A collector failure is surfaced, and the action still stands. */

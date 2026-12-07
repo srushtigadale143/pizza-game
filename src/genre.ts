@@ -26,6 +26,10 @@ export const GENRE = {
   subtitle: 'Order Ticket',
   /** The endpoint that supplies the shift's configuration. */
   referenceEndpoint: '/api/orders/reference',
+  /** The one legal way to learn an answer before the oven. */
+  hintEndpoint: '/api/hint',
+  /** Where a finished order is submitted for scoring. */
+  bakeEndpoint: '/api/orders/bake',
   /** Where a recorded event is sent. */
   collectorEndpoint: '/api/events',
   summary:
@@ -48,6 +52,8 @@ export interface Panel {
   readonly subtitle: string;
   /** Shown above the buttons. The question prompt, during the quiz. */
   readonly prompt: string | null;
+  /** The ingredient the spent hint named, only while its question is on the table. */
+  readonly hintReveal: string | null;
   readonly buttons: readonly PanelButton[];
 }
 
@@ -66,28 +72,46 @@ function actionPanel(config: GameConfig, state: GameState): Panel {
   const question = currentQuestion(config, state);
 
   if (question !== undefined) {
+    const hintSpent = state.hint !== null;
+    const hintPending = state.hintPending !== null;
+    const hintButton: PanelButton = {
+      action: { type: 'request-hint', question: question.id } as const,
+      label: hintPending ? 'Hint…' : 'Hint',
+      hint: hintSpent
+        ? 'Already spent this shift.'
+        : hintPending
+          ? 'Asking the kitchen…'
+          : 'Ask the kitchen for this answer. Once a shift.',
+      disabled: hintSpent || hintPending,
+    };
+
     return {
       id: 'question',
       title: `Question ${state.questionIndex + 1} of ${config.questions.length}`,
       subtitle: config.customer,
       prompt: question.prompt,
-      buttons: question.options.map((option) => ({
-        action: { type: 'answer', question: question.id, option } as const,
-        label: labelOf(config, option),
-        hint: 'Put this one on.',
-      })),
+      hintReveal:
+        state.hint !== null && state.hint.question === question.id
+          ? labelOf(config, state.hint.ingredient)
+          : null,
+      buttons: [
+        ...question.options.map((option) => ({
+          action: { type: 'answer', question: question.id, option } as const,
+          label: labelOf(config, option),
+          hint: 'Put this one on.',
+        })),
+        hintButton,
+      ],
     };
   }
 
-  if (state.phase === 'ready' || state.phase === 'baked') {
+  if (state.phase === 'ready' || state.phase === 'baking' || state.phase === 'baked') {
     return {
       id: 'ready',
       title: 'Order taken',
       subtitle: `${config.questions.length} of ${config.questions.length} answered`,
-      prompt:
-        state.phase === 'ready'
-          ? 'That is everything they asked for. Nothing is scored until it comes out of the oven.'
-          : 'The pizza has been served.',
+      prompt: readyPrompt(state.phase),
+      hintReveal: null,
       buttons: [],
     };
   }
@@ -97,6 +121,7 @@ function actionPanel(config: GameConfig, state: GameState): Panel {
   return {
     id: 'pantry',
     title: 'Pantry',
+    hintReveal: null,
     subtitle:
       next === undefined
         ? 'The base is laid'
@@ -110,6 +135,17 @@ function actionPanel(config: GameConfig, state: GameState): Panel {
   };
 }
 
+function readyPrompt(phase: GameState['phase']): string {
+  switch (phase) {
+    case 'ready':
+      return 'That is everything they asked for. Nothing is scored until it comes out of the oven.';
+    case 'baking':
+      return 'In the oven. Waiting to hear how it scored.';
+    default:
+      return 'The pizza has been served.';
+  }
+}
+
 function ovenPanel(config: GameConfig, state: GameState): Panel {
   const total = config.questions.length;
 
@@ -119,11 +155,30 @@ function ovenPanel(config: GameConfig, state: GameState): Panel {
       title: 'Oven',
       subtitle: 'Served',
       prompt: null,
+      hintReveal: null,
       buttons: [
         {
           action: { type: 'bake' } as const,
           label: 'Bake the pizza',
           hint: 'This one is done. Try again, or take the next customer.',
+          disabled: true,
+        },
+      ],
+    };
+  }
+
+  if (state.phase === 'baking') {
+    return {
+      id: 'oven',
+      title: 'Oven',
+      subtitle: 'Baking…',
+      prompt: null,
+      hintReveal: null,
+      buttons: [
+        {
+          action: { type: 'bake' } as const,
+          label: 'Baking…',
+          hint: 'Waiting to hear back from the oven.',
           disabled: true,
         },
       ],
@@ -137,6 +192,7 @@ function ovenPanel(config: GameConfig, state: GameState): Panel {
     title: 'Oven',
     subtitle: ready ? 'Everything is on' : `${total - state.answers.length} still to answer`,
     prompt: null,
+    hintReveal: null,
     buttons: [
       {
         action: { type: 'bake' } as const,

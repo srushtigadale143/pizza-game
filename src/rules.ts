@@ -1,12 +1,15 @@
 /**
- * rules.ts - the whole game, as two pure functions.
+ * rules.ts - the whole game, as one pure function.
  *
  * No DOM, no clock, no randomness, no I/O. Given the same config, state and
  * action, evaluate always returns the same result.
  *
- * Nothing here tells the player whether an answer was right. A chosen topping
- * goes on the pizza and the game moves on; the reckoning happens once, in
- * verdictFor, when the pizza bakes.
+ * Nothing here tells the player whether an answer was right, and nothing here
+ * knows a single answer: the server is the only place that does. A hint or a
+ * bake is a two-step conversation - a synchronous request, validated and
+ * recorded here, and a later action that applies whatever the server (or a
+ * deterministic fallback, if it failed) replied with. app.ts owns the network
+ * call in between; this file only ever sees the two ends of it.
  */
 
 import {
@@ -17,15 +20,12 @@ import {
   type GameConfig,
   type GameState,
   type IngredientId,
-  type Mistake,
   type PlacedLayer,
   type QuestionId,
   type RejectReason,
   type Verdict,
   ingredientOf,
   labelOf,
-  passMarkFor,
-  POINTS_PER_CORRECT,
 } from './models.js';
 
 export function initialState(config: GameConfig): GameState {
@@ -36,6 +36,8 @@ export function initialState(config: GameConfig): GameState {
     answers: [],
     sequence: 0,
     verdict: null,
+    hint: null,
+    hintPending: null,
   };
 }
 
@@ -48,13 +50,31 @@ export function evaluate(
     return reject(state, 'already-complete');
   }
 
+  // While the oven call is in flight, only its own resolution may move
+  // things on: nothing can be placed, answered or hinted on top of it.
+  if (
+    state.phase === 'baking' &&
+    action.type !== 'verdict-received' &&
+    action.type !== 'bake-failed'
+  ) {
+    return reject(state, 'oven-busy');
+  }
+
   switch (action.type) {
     case 'place':
       return place(config, state, action.ingredient);
     case 'answer':
       return answer(config, state, action.question, action.option);
+    case 'request-hint':
+      return requestHint(config, state, action.question);
+    case 'hint-resolved':
+      return hintResolved(config, state, action.question, action.ingredient);
     case 'bake':
       return bake(config, state);
+    case 'verdict-received':
+      return verdictReceived(state, action.verdict);
+    case 'bake-failed':
+      return bakeFailed(state);
   }
 }
 
@@ -141,12 +161,12 @@ function answer(
   const allAnswered = answers.length === config.questions.length;
 
   const next: GameState = {
+    ...state,
     phase: allAnswered ? 'ready' : 'quiz',
     layers,
     questionIndex: answers.length,
     answers,
     sequence: state.sequence + 1,
-    verdict: null,
   };
 
   const effect: AcceptEffect = allAnswered ? 'ready' : 'answered';
@@ -158,12 +178,102 @@ function answer(
 }
 
 /* ------------------------------------------------------------------ */
-/* bake - sending it in early                                          */
+/* hint - a round trip to the server, spent at most once a run         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Opens a hint request for the question on the table. Does not reveal
+ * anything by itself: it only marks one request in flight, so app.ts knows
+ * to go ask the server, and a second click cannot start a second one.
+ */
+function requestHint(
+  config: GameConfig,
+  state: GameState,
+  question: QuestionId,
+): EvaluateResult {
+  if (state.phase !== 'quiz') {
+    return reject(state, 'quiz-not-started');
+  }
+
+  if (state.hint !== null) {
+    return reject(state, 'hint-already-used');
+  }
+
+  if (state.hintPending !== null) {
+    return reject(state, 'hint-already-pending');
+  }
+
+  const asked = config.questions[state.questionIndex];
+  if (asked === undefined || asked.id !== question) {
+    return reject(state, 'stale-question');
+  }
+
+  const next: GameState = {
+    ...state,
+    hintPending: asked.id,
+    sequence: state.sequence + 1,
+  };
+
+  return {
+    status: 'accepted',
+    state: next,
+    effect: 'hint-requested',
+    message: 'Asking the kitchen for a hint…',
+  };
+}
+
+/**
+ * Applies the server's reply to the one hint request in flight. A response
+ * that names something other than one of that question's four options is
+ * not a hint at all: it is treated exactly like a failed request, and
+ * nothing is spent, so the player can simply ask again.
+ */
+function hintResolved(
+  config: GameConfig,
+  state: GameState,
+  question: QuestionId,
+  ingredient: IngredientId | null,
+): EvaluateResult {
+  if (state.hintPending === null || state.hintPending !== question) {
+    return reject(state, 'hint-not-pending');
+  }
+
+  const asked = config.questions.find((candidate) => candidate.id === question);
+  const legal = ingredient !== null && asked !== undefined && asked.options.includes(ingredient);
+
+  if (!legal) {
+    const next: GameState = { ...state, hintPending: null, sequence: state.sequence + 1 };
+    return {
+      status: 'accepted',
+      state: next,
+      effect: 'hint-unavailable',
+      message: 'No hint came through. Nothing was spent - ask again anytime.',
+    };
+  }
+
+  const next: GameState = {
+    ...state,
+    hintPending: null,
+    hint: { question, ingredient },
+    sequence: state.sequence + 1,
+  };
+
+  return {
+    status: 'accepted',
+    state: next,
+    effect: 'hint-confirmed',
+    message: `Hint confirmed: the customer means ${labelOf(config, ingredient)}.`,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* bake - a round trip to the server, which does the actual scoring    */
 /* ------------------------------------------------------------------ */
 
 /**
  * The oven only accepts a finished order. The view disables the button to
- * match, but this is the rule that actually holds the line.
+ * match, but this is the rule that actually holds the line. Accepting it
+ * does not score anything: it only sends the order, and waits.
  */
 function bake(config: GameConfig, state: GameState): EvaluateResult {
   if (state.layers.length === 0) {
@@ -176,72 +286,56 @@ function bake(config: GameConfig, state: GameState): EvaluateResult {
 
   const next: GameState = {
     ...state,
-    phase: 'baked',
+    phase: 'baking',
     sequence: state.sequence + 1,
-    verdict: verdictFor(config, state.answers),
   };
 
   return {
     status: 'accepted',
     state: next,
-    effect: 'baked',
-    message: 'Into the oven it goes.',
+    effect: 'baking',
+    message: 'Into the oven it goes. Waiting to hear how it scored.',
   };
 }
 
-/* ------------------------------------------------------------------ */
-/* verdict - the only place correctness is decided                     */
-/* ------------------------------------------------------------------ */
-
-function verdictFor(
-  config: GameConfig,
-  answers: readonly ChosenAnswer[],
-): Verdict {
-  const mistakes: Mistake[] = [];
-
-  for (const given of answers) {
-    const question = config.questions.find((candidate) => candidate.id === given.question);
-    if (question === undefined || question.answer === given.chosen) continue;
-    mistakes.push({
-      question: question.id,
-      prompt: question.prompt,
-      chosen: given.chosen,
-      wanted: question.answer,
-    });
+/** The server scored the order. */
+function verdictReceived(state: GameState, verdict: Verdict): EvaluateResult {
+  if (state.phase !== 'baking') {
+    return reject(state, 'not-baking');
   }
 
-  const total = config.questions.length;
-  const correctCount = answers.length - mistakes.length;
+  const next: GameState = {
+    ...state,
+    phase: 'baked',
+    verdict,
+    sequence: state.sequence + 1,
+  };
 
-  // Five points a question, nothing for a wrong one. Full marks or nothing.
-  const score = correctCount * POINTS_PER_CORRECT;
-  const passMark = passMarkFor(config);
-  const passed = score === passMark;
+  return { status: 'accepted', state: next, effect: 'baked', message: 'Out of the oven.' };
+}
+
+/**
+ * The server could not be reached, or answered with a failure. The
+ * deterministic fallback is to hand the order straight back: still complete,
+ * still unscored, and bakeable again whenever the oven is back.
+ */
+function bakeFailed(state: GameState): EvaluateResult {
+  if (state.phase !== 'baking') {
+    return reject(state, 'not-baking');
+  }
+
+  const next: GameState = {
+    ...state,
+    phase: 'ready',
+    sequence: state.sequence + 1,
+  };
 
   return {
-    passed,
-    correctCount,
-    total,
-    score,
-    passMark,
-    mistakes,
-    headline: headlineFor(config.customer, passed, score, passMark),
+    status: 'accepted',
+    state: next,
+    effect: 'bake-retry',
+    message: 'The oven did not answer. The order is still complete - try baking again.',
   };
-}
-
-function headlineFor(
-  customer: string,
-  passed: boolean,
-  score: number,
-  passMark: number,
-): string {
-  if (passed) {
-    return `${score} out of ${passMark}. ${customer} says you listened to every single word.`;
-  }
-
-  return score === 0
-    ? `${score} out of ${passMark}. ${customer} does not recognise this pizza at all.`
-    : `${score} out of ${passMark}. ${customer} needed all ${passMark} for this to leave the kitchen.`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -274,7 +368,12 @@ export const REJECTION_MESSAGES: Record<RejectReason, string> = {
   'quiz-not-started': 'Finish the base before answering anything.',
   'stale-question': 'The customer has moved on to the next question.',
   'not-an-option': 'That was not one of the four.',
+  'hint-already-used': 'You already spent your one hint this shift.',
+  'hint-already-pending': 'Still waiting on the last hint request.',
+  'hint-not-pending': 'That hint was not asked for.',
   'nothing-to-bake': 'There is nothing on the base yet.',
   'order-not-finished': 'The customer has not finished ordering yet.',
+  'oven-busy': 'The order is already in the oven. Wait for it.',
+  'not-baking': 'Nothing is in the oven right now.',
   'already-complete': 'This pizza is baked. Start a new order to make another.',
 };

@@ -47,12 +47,15 @@ export interface Ingredient {
 /**
  * One thing the customer wants, described rather than named. Exactly four
  * options; exactly one of them is what they actually meant.
+ *
+ * No `answer` field: the server is the only place that ever knows which
+ * option is correct. The client learns one early only through a spent hint,
+ * and the rest only once the oven replies.
  */
 export interface Question {
   readonly id: QuestionId;
   readonly prompt: string;
   readonly options: readonly IngredientId[];
-  readonly answer: IngredientId;
 }
 
 export interface GameConfig {
@@ -64,6 +67,8 @@ export interface GameConfig {
   readonly base: readonly IngredientId[];
   readonly pantry: readonly Ingredient[];
   readonly questions: readonly Question[];
+  /** Identifies this ticket to the server for later hint and bake requests. */
+  readonly ticketIndex: number;
 }
 
 /** Total layers on a finished pizza: the base, plus one per question. */
@@ -86,16 +91,9 @@ export function labelOf(config: GameConfig, id: IngredientId): string {
 /* State                                                               */
 /* ------------------------------------------------------------------ */
 
-/** base: laying sauce and cheese. quiz: answering. ready: waiting for the oven. */
-export type Phase = 'base' | 'quiz' | 'ready' | 'baked';
-
-/** What one correct answer is worth. */
-export const POINTS_PER_CORRECT = 5;
-
-/** The score needed to pass: every question right, and nothing less. */
-export function passMarkFor(config: GameConfig): number {
-  return config.questions.length * POINTS_PER_CORRECT;
-}
+/** base: laying sauce and cheese. quiz: answering. ready: waiting for the oven.
+ *  baking: the oven call is in flight. baked: the server has replied with a verdict. */
+export type Phase = 'base' | 'quiz' | 'ready' | 'baking' | 'baked';
 
 export interface PlacedLayer {
   readonly ingredient: IngredientId;
@@ -124,12 +122,22 @@ export interface Verdict {
   readonly passed: boolean;
   readonly correctCount: number;
   readonly total: number;
-  /** POINTS_PER_CORRECT for each right answer, nothing for a wrong one. */
+  /** Five points for each right answer, nothing for a wrong one. */
   readonly score: number;
   readonly passMark: number;
   /** Empty when the pizza passed. */
   readonly mistakes: readonly Mistake[];
   readonly headline: string;
+}
+
+/**
+ * The one hint spent this run, as confirmed by the server. Names the
+ * question it was spent on, so a later question never shows an answer it
+ * was not spent on.
+ */
+export interface HintRecord {
+  readonly question: QuestionId;
+  readonly ingredient: IngredientId;
 }
 
 export interface GameState {
@@ -140,8 +148,12 @@ export interface GameState {
   readonly answers: readonly ChosenAnswer[];
   /** Increments once per accepted action. Never moves on a rejection. */
   readonly sequence: number;
-  /** Null until the pizza is baked. */
+  /** Null until the server has replied to a bake with a verdict. */
   readonly verdict: Verdict | null;
+  /** Null until the one hint for this run has been confirmed by the server. */
+  readonly hint: HintRecord | null;
+  /** The question a hint request is in flight for, or null if none is pending. */
+  readonly hintPending: QuestionId | null;
 }
 
 /** The question now on the table, or undefined outside the quiz. */
@@ -165,8 +177,27 @@ export type GameAction =
       readonly question: QuestionId;
       readonly option: IngredientId;
     }
-  /** Send it to the oven now, finished or not. */
-  | { readonly type: 'bake' };
+  /** Ask the server for the answer to the question on the table. Once per run. */
+  | { readonly type: 'request-hint'; readonly question: QuestionId }
+  /**
+   * Applies the server's reply to a hint request. A null ingredient means the
+   * request failed or came back invalid: the deterministic fallback is simply
+   * no hint, never a guess, and the one use is not spent.
+   */
+  | {
+      readonly type: 'hint-resolved';
+      readonly question: QuestionId;
+      readonly ingredient: IngredientId | null;
+    }
+  /** Send it to the oven now, finished or not. The server does the scoring. */
+  | { readonly type: 'bake' }
+  /** The oven replied with a verdict. */
+  | { readonly type: 'verdict-received'; readonly verdict: Verdict }
+  /**
+   * The bake request failed. The deterministic fallback is to hand the order
+   * back, unscored and still complete, so baking can simply be tried again.
+   */
+  | { readonly type: 'bake-failed' };
 
 /* ------------------------------------------------------------------ */
 /* Result envelope                                                     */
@@ -180,15 +211,29 @@ export type RejectReason =
   | 'quiz-not-started'
   | 'stale-question'
   | 'not-an-option'
+  | 'hint-already-used'
+  | 'hint-already-pending'
+  | 'hint-not-pending'
   | 'nothing-to-bake'
   | 'order-not-finished'
+  | 'oven-busy'
+  | 'not-baking'
   | 'already-complete';
 
 /**
  * What an accepted action did. None of these say whether an answer was right:
  * that is the point of the game.
  */
-export type AcceptEffect = 'base-laid' | 'answered' | 'ready' | 'baked';
+export type AcceptEffect =
+  | 'base-laid'
+  | 'answered'
+  | 'hint-requested'
+  | 'hint-confirmed'
+  | 'hint-unavailable'
+  | 'ready'
+  | 'baking'
+  | 'baked'
+  | 'bake-retry';
 
 /**
  * Every evaluation returns a state. A rejected action returns the state it was
@@ -243,7 +288,7 @@ export function checkInvariants(
   if (state.phase === 'base' && state.answers.length > 0) {
     broken.push('nothing can be answered before the base is laid');
   }
-  if (state.phase === 'ready' && state.answers.length !== config.questions.length) {
+  if ((state.phase === 'ready' || state.phase === 'baking') && state.answers.length !== config.questions.length) {
     broken.push('the oven only waits once every question is answered');
   }
   if (state.answers.length > config.questions.length) {
@@ -270,6 +315,16 @@ export function checkInvariants(
   const questions = state.answers.map((answer) => answer.question);
   if (new Set(questions).size !== questions.length) {
     broken.push('a question may only be answered once');
+  }
+
+  if (state.hint !== null) {
+    const asked = config.questions.some((question) => question.id === state.hint?.question);
+    if (!asked) {
+      broken.push('the hint names a question that was actually asked');
+    }
+  }
+  if (state.hintPending !== null && state.hint !== null) {
+    broken.push('a confirmed hint is not still pending');
   }
 
   return broken;

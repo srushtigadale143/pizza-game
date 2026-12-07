@@ -18,6 +18,7 @@ import {
   type GameState,
   type Ingredient,
 } from './models.js';
+import { rowOutcomeFor } from './ticket.js';
 
 export interface ViewHandles {
   readonly onAction: (action: GameAction) => void;
@@ -274,28 +275,9 @@ function paintTicket(shell: Shell, config: GameConfig, state: GameState): void {
     const given = state.answers[index];
     const note = row.querySelector('.row-note');
 
-    if (verdict === null) {
-      // Mid-game: say only that it was answered, never whether it was right.
-      setRow(row, given === undefined ? 'todo' : 'answered');
-      if (note !== null) {
-        note.textContent = given === undefined ? '' : labelOf(config, given.chosen);
-      }
-      return;
-    }
-
-    if (given === undefined) {
-      setRow(row, 'missed');
-      if (note !== null) note.textContent = 'never asked';
-      return;
-    }
-
-    const right = given.chosen === question.answer;
-    setRow(row, right ? 'done' : 'missed');
-    if (note !== null) {
-      note.textContent = right
-        ? labelOf(config, given.chosen)
-        : `${labelOf(config, given.chosen)} → wanted ${labelOf(config, question.answer)}`;
-    }
+    const outcome = rowOutcomeFor(config, question, given, verdict);
+    setRow(row, outcome.status);
+    if (note !== null) note.textContent = outcome.note;
   });
 
   setMeta(shell.ticket, 'layers', `Layers ${state.layers.length}/${totalLayers(config)}`);
@@ -476,9 +458,10 @@ function paintVerdict(shell: Shell, config: GameConfig, state: GameState): void 
     .map((question, index) => {
       const given = state.answers[index];
       if (given === undefined) return '<span class="pip missed">○</span>';
-      return given.chosen === question.answer
-        ? '<span class="pip right">★</span>'
-        : '<span class="pip wrong">✕</span>';
+      const missed = verdict.mistakes.some((mistake) => mistake.question === question.id);
+      return missed
+        ? '<span class="pip wrong">✕</span>'
+        : '<span class="pip right">★</span>';
     })
     .join('');
 
@@ -531,6 +514,14 @@ function paintPanels(shell: Shell, config: GameConfig, state: GameState): void {
     setText(scope, '.panel-subtitle', panel.subtitle);
     if (panel.prompt !== null) setText(scope, '.prompt', `“${panel.prompt}”`);
 
+    const hintNode = scope.querySelector<HTMLElement>('.hint-reveal');
+    if (hintNode !== null) {
+      hintNode.hidden = panel.hintReveal === null;
+      if (panel.hintReveal !== null) {
+        setText(scope, '.hint-reveal', `Hint: it is ${panel.hintReveal}.`);
+      }
+    }
+
     const elements = scope.querySelectorAll<HTMLButtonElement>('button[data-action]');
 
     panel.buttons.forEach((entry, index) => {
@@ -566,8 +557,9 @@ function renderPanel(panel: Panel): string {
         entry.action.type === 'place'
           ? ` data-ingredient="${escapeHtml(entry.action.ingredient)}"`
           : '';
+      const chipClass = entry.action.type === 'request-hint' ? 'chip chip-hint-button' : 'chip';
       return `
-        <button type="button" class="chip"
+        <button type="button" class="${chipClass}"
                 data-action="${payload}"${ingredient}
                 title="${escapeHtml(entry.hint)}">
           <span class="chip-label">${escapeHtml(entry.label)}</span>
@@ -581,6 +573,10 @@ function renderPanel(panel: Panel): string {
       ? ''
       : `<p class="prompt">“${escapeHtml(panel.prompt)}”</p>`;
 
+  const hintReveal = `<p class="hint-reveal" hidden>${
+    panel.hintReveal === null ? '' : escapeHtml(`Hint: it is ${panel.hintReveal}.`)
+  }</p>`;
+
   return `
     <div class="panel panel-${panel.id}">
       <h2>
@@ -588,6 +584,7 @@ function renderPanel(panel: Panel): string {
         <span class="panel-subtitle">${escapeHtml(panel.subtitle)}</span>
       </h2>
       ${prompt}
+      ${hintReveal}
       <div class="chips">${buttons}</div>
     </div>
   `;

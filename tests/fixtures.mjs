@@ -2,7 +2,11 @@
  * fixtures.mjs - deterministic inputs shared by the test files.
  *
  * Expected values are written out by hand in the tests, never computed with
- * the same code under test.
+ * the same code under test. The config here carries no answers at all - the
+ * server is the only place that ever knows one - so "RIGHT_ANSWERS" is just a
+ * plausible sequence the tests use to drive a run to completion; the actual
+ * verdicts used in bake tests are also written out by hand, standing in for
+ * whatever the server would have replied.
  */
 
 export const PANTRY = [
@@ -18,8 +22,8 @@ export const PANTRY = [
 
 /**
  * P-fixture reference config.
- *   base      sauce, then mozzarella
- *   answers   mushroom, olive, basil, pineapple
+ *   base   sauce, then mozzarella
+ *   quiz   four questions, no answers shipped to the client
  */
 export const REFERENCE_CONFIG = Object.freeze({
   version: 1,
@@ -28,35 +32,32 @@ export const REFERENCE_CONFIG = Object.freeze({
   note: 'I will describe them.',
   base: ['sauce', 'mozzarella'],
   pantry: PANTRY,
+  ticketIndex: 0,
   questions: [
     {
       id: 'q1',
       prompt: 'The one that grows in the dark.',
       options: ['mushroom', 'basil', 'olive', 'chilli'],
-      answer: 'mushroom',
     },
     {
       id: 'q2',
       prompt: 'The black rings from the brine jar.',
       options: ['olive', 'pepperoni', 'chilli', 'pineapple'],
-      answer: 'olive',
     },
     {
       id: 'q3',
       prompt: 'The leaf you would put in pesto.',
       options: ['basil', 'mushroom', 'olive', 'pineapple'],
-      answer: 'basil',
     },
     {
       id: 'q4',
       prompt: 'The tropical one that starts arguments.',
       options: ['pineapple', 'chilli', 'basil', 'pepperoni'],
-      answer: 'pineapple',
     },
   ],
 });
 
-/** Every correct answer for the reference ticket, in order. */
+/** A plausible answer sequence, used to drive the reference ticket to a bake. */
 export const RIGHT_ANSWERS = ['mushroom', 'olive', 'basil', 'pineapple'];
 
 /** A two-question ticket used by the learner regression. */
@@ -67,25 +68,32 @@ export const SHORT_CONFIG = Object.freeze({
   note: 'Make it hot.',
   base: ['sauce', 'mozzarella'],
   pantry: PANTRY,
+  ticketIndex: 1,
   questions: [
     {
       id: 'h1',
       prompt: 'The paprika sausage, sliced.',
       options: ['pepperoni', 'mushroom', 'olive', 'basil'],
-      answer: 'pepperoni',
     },
     {
       id: 'h2',
       prompt: 'The small red one that burns.',
       options: ['chilli', 'olive', 'basil', 'mushroom'],
-      answer: 'chilli',
     },
   ],
 });
 
 export const place = (ingredient) => ({ type: 'place', ingredient });
 export const answer = (question, option) => ({ type: 'answer', question, option });
+export const requestHintAction = (question) => ({ type: 'request-hint', question });
+export const hintResolvedAction = (question, ingredient) => ({
+  type: 'hint-resolved',
+  question,
+  ingredient,
+});
 export const BAKE = { type: 'bake' };
+export const verdictReceivedAction = (verdict) => ({ type: 'verdict-received', verdict });
+export const BAKE_FAILED = { type: 'bake-failed' };
 
 /** The two base placements every run starts with. */
 export const LAY_BASE = [place('sauce'), place('mozzarella')];
@@ -93,6 +101,30 @@ export const LAY_BASE = [place('sauce'), place('mozzarella')];
 /** Answers the nth question (0-based) of a config with the given option. */
 export function reply(config, index, option) {
   return answer(config.questions[index].id, option);
+}
+
+/** Opens a hint request on the nth question (0-based) of a config. */
+export function askHint(config, index) {
+  return requestHintAction(config.questions[index].id);
+}
+
+/** The server's reply to the hint request on the nth question (0-based). */
+export function resolveHint(config, index, ingredient) {
+  return hintResolvedAction(config.questions[index].id, ingredient);
+}
+
+/** A verdict as the server would send it back, written out by hand. */
+export function sampleVerdict(overrides = {}) {
+  return {
+    passed: true,
+    correctCount: 4,
+    total: 4,
+    score: 20,
+    passMark: 20,
+    mistakes: [],
+    headline: '20 out of 20. Full marks.',
+    ...overrides,
+  };
 }
 
 /** Applies a sequence of actions, returning the final state and last result. */

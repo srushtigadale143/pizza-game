@@ -67,13 +67,41 @@ async function main() {
     ),
   );
   check(
-    'every answer is one of its own options',
-    questions.every((question) => question.options?.includes(question.answer)),
+    'no question exposes an answer: the server is the only place that knows one',
+    questions.every((question) => !('answer' in question)),
   );
-  check(
-    'the answer is not always in the same position',
-    new Set(questions.map((question) => question.options?.indexOf(question.answer))).size > 1,
-  );
+  check('the config names a ticketIndex', typeof body.ticketIndex === 'number');
+
+  if (questions.length > 0) {
+    const firstQuestion = questions[0];
+    const hint = await fetch(
+      `${base}/api/hint?ticket=${body.ticketIndex}&question=${encodeURIComponent(firstQuestion.id)}`,
+    );
+    check('the hint endpoint answers', hint.ok, `status ${hint.status}`);
+    const hintBody = await hint.json();
+    check(
+      'the hint names one of the question\'s own options',
+      firstQuestion.options?.includes(hintBody.ingredient),
+    );
+
+    const bake = await fetch(`${base}/api/orders/bake`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ticket: body.ticketIndex,
+        answers: questions.map((question) => ({
+          question: question.id,
+          chosen: question.options[0],
+        })),
+      }),
+    });
+    check('the bake endpoint answers', bake.ok, `status ${bake.status}`);
+    const bakeBody = await bake.json();
+    check(
+      'the bake endpoint returns a scored verdict',
+      typeof bakeBody.verdict?.passed === 'boolean' && typeof bakeBody.verdict?.score === 'number',
+    );
+  }
 
   const runId = `check-${Date.now()}`;
   const posted = await fetch(`${base}/api/events`, {

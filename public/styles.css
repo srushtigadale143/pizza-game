@@ -587,6 +587,19 @@ body {
   animation: rise 0.35s ease both;
 }
 
+/* The one hint, once it has been spent on the question now on the table. */
+.hint-reveal {
+  margin: -6px 0 14px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #ffe8b0;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px dashed rgba(242, 177, 52, 0.55);
+  background: rgba(242, 177, 52, 0.12);
+  animation: rise 0.3s ease both;
+}
+
 .panel-question .chip {
   flex-basis: 100%;
   background: rgba(0, 0, 0, 0.32);
@@ -595,6 +608,50 @@ body {
 .panel-question .chip:hover:not(:disabled) {
   border-color: var(--accent-2);
   background: rgba(242, 177, 52, 0.16);
+}
+
+/* The hint button is secondary to the four answer chips: smaller and quieter.
+   The badge in the corner says, at a glance, that only one hint is allowed. */
+.chip-hint-button {
+  position: relative;
+  flex-basis: auto !important;
+  flex: 0 0 auto;
+  align-self: flex-start;
+  padding: 7px 34px 7px 12px;
+  border-style: dashed;
+  background: rgba(0, 0, 0, 0.18) !important;
+}
+
+.chip-hint-button .chip-label {
+  font-size: 12.5px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+}
+
+.chip-hint-button .chip-hint {
+  font-size: 10.5px;
+  color: #a98f7d;
+}
+
+/* "×1" while the hint is still available, swapped for a muted "used" once spent. */
+.chip-hint-button::after {
+  content: '×1';
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: #241a14;
+  background: var(--accent-2);
+  border-radius: 999px;
+  padding: 1px 6px;
+}
+
+.chip-hint-button:disabled::after {
+  content: 'used';
+  color: #8b7360;
+  background: rgba(255, 255, 255, 0.08);
 }
 
 .chips {

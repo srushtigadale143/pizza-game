@@ -5,13 +5,20 @@
  *   GET  /                      the game
  *   GET  /dist/*, /*            static assets
  *   GET  /api/orders/reference  the shift configuration (rotates per request)
- *                               ?ticket=N pins a specific ticket
+ *                               ?ticket=N pins a specific ticket. Answers are
+ *                               never included: the server is the only place
+ *                               that ever sees one.
+ *   GET  /api/hint              ?ticket=N&question=ID -> { ingredient }
+ *                               The one legal way to learn an answer early.
+ *   POST /api/orders/bake       { ticket, answers } -> the computed verdict.
+ *                               The only place a pizza is actually scored.
  *   POST /api/events            the event collector
  *   GET  /api/events            recorded rows, ?run=<runId> to filter
  *
  * Fault injection, for evidencing the failure paths:
- *   P2_FAULT=http | malformed | definition | collector   (env var at startup)
- *   GET /api/fault/<mode|clear>                          (at runtime)
+ *   P2_FAULT=http | malformed | definition | collector |
+ *            hint-down | hint-invalid | hint-timeout | bake-down
+ *     env var at startup, or GET /api/fault/<mode|clear> at runtime.
  */
 
 import { createServer } from 'node:http';
@@ -27,8 +34,26 @@ const EVENT_LOG = join(ROOT, 'events.log.jsonl');
 const PORT = Number(process.env.PORT ?? 4182);
 const HOST = process.env.HOST ?? '127.0.0.1';
 
-const VALID_FAULTS = new Set(['http', 'malformed', 'definition', 'collector']);
+const VALID_FAULTS = new Set([
+  'http',
+  'malformed',
+  'definition',
+  'collector',
+  'hint-down',
+  'hint-invalid',
+  'hint-timeout',
+  'bake-down',
+]);
 let fault = VALID_FAULTS.has(process.env.P2_FAULT ?? '') ? process.env.P2_FAULT : null;
+
+/** How long the hint-timeout fault waits before answering: long enough that
+ *  the client's own timeout always fires first. */
+const HINT_TIMEOUT_DELAY_MS = 6000;
+
+function delay(ms) {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Game data                                                           */
@@ -252,6 +277,56 @@ function configFor(index) {
   };
 }
 
+/**
+ * The config as the player is allowed to see it: no answers, plus the ticket
+ * index so later hint and bake requests can be matched back to this ticket.
+ */
+function publicConfigFor(index) {
+  const full = configFor(index);
+  return {
+    ...full,
+    ticketIndex: index,
+    questions: full.questions.map(({ answer, ...rest }) => rest),
+  };
+}
+
+const POINTS_PER_CORRECT = 5;
+
+/**
+ * Scores a finished order. Mirrors rules.ts's verdictFor: the server is now
+ * the only place that ever sees an answer, so it is the only place this can
+ * be computed.
+ */
+function verdictFor(index, answers) {
+  const full = configFor(index);
+  const mistakes = [];
+
+  for (const given of answers) {
+    const question = full.questions.find((candidate) => candidate.id === given.question);
+    if (question === undefined || question.answer === given.chosen) continue;
+    mistakes.push({
+      question: question.id,
+      prompt: question.prompt,
+      chosen: given.chosen,
+      wanted: question.answer,
+    });
+  }
+
+  const total = full.questions.length;
+  const correctCount = answers.length - mistakes.length;
+  const score = correctCount * POINTS_PER_CORRECT;
+  const passMark = total * POINTS_PER_CORRECT;
+  const passed = score === passMark;
+
+  const headline = passed
+    ? `${score} out of ${passMark}. ${full.customer} says you listened to every single word.`
+    : score === 0
+      ? `${score} out of ${passMark}. ${full.customer} does not recognise this pizza at all.`
+      : `${score} out of ${passMark}. ${full.customer} needed all ${passMark} for this to leave the kitchen.`;
+
+  return { passed, correctCount, total, score, passMark, mistakes, headline };
+}
+
 /* ------------------------------------------------------------------ */
 /* Event collector                                                     */
 /* ------------------------------------------------------------------ */
@@ -277,6 +352,14 @@ const server = createServer(async (req, res) => {
   try {
     if (url.pathname === '/api/orders/reference' && req.method === 'GET') {
       return sendReference(url, res);
+    }
+
+    if (url.pathname === '/api/hint' && req.method === 'GET') {
+      return await sendHint(url, res);
+    }
+
+    if (url.pathname === '/api/orders/bake' && req.method === 'POST') {
+      return await bakeOrder(req, res);
     }
 
     if (url.pathname === '/api/events') {
@@ -319,8 +402,9 @@ function sendReference(url, res) {
       note: '',
       base: ['sauce', 'mozzarella'],
       pantry: PANTRY,
+      ticketIndex: 0,
       questions: [
-        { id: 'q1', prompt: 'Only three options here.', options: ['olive', 'basil', 'ham'], answer: 'olive' },
+        { id: 'q1', prompt: 'Only three options here.', options: ['olive', 'basil', 'ham'] },
       ],
     });
   }
@@ -330,7 +414,67 @@ function sendReference(url, res) {
     return json(res, 400, { error: 'ticket must be a number' });
   }
 
-  return json(res, 200, configFor(Math.abs(index)));
+  return json(res, 200, publicConfigFor(Math.abs(index)));
+}
+
+/** The one legal way to learn an answer before the oven: one question, once. */
+async function sendHint(url, res) {
+  const ticket = Number(url.searchParams.get('ticket'));
+  const questionId = url.searchParams.get('question');
+
+  if (!Number.isFinite(ticket) || questionId === null) {
+    return json(res, 400, { error: 'ticket and question are required' });
+  }
+
+  if (fault === 'hint-down') {
+    return json(res, 503, { error: 'the kitchen cannot take a hint request right now' });
+  }
+
+  if (fault === 'hint-timeout') {
+    // Deliberately slower than any sane client timeout, to exercise that path
+    // distinctly from an immediate error.
+    await delay(HINT_TIMEOUT_DELAY_MS);
+    return json(res, 200, { ingredient: 'sauce' });
+  }
+
+  const full = configFor(Math.abs(ticket));
+  const question = full.questions.find((candidate) => candidate.id === questionId);
+  if (question === undefined) {
+    return json(res, 404, { error: `no such question "${questionId}" on this ticket` });
+  }
+
+  if (fault === 'hint-invalid') {
+    // Advice naming something that was never one of the four options. The
+    // browser must treat this exactly like no hint at all, never place it.
+    return json(res, 200, { ingredient: 'anchovy' });
+  }
+
+  return json(res, 200, { ingredient: question.answer });
+}
+
+/** The only place a pizza is ever actually scored. */
+async function bakeOrder(req, res) {
+  const body = await readBody(req);
+
+  if (fault === 'bake-down') {
+    return json(res, 503, { error: 'the oven is down' });
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return json(res, 400, { error: 'bake body was not JSON' });
+  }
+
+  const ticket = Number(payload?.ticket);
+  const answers = payload?.answers;
+
+  if (!Number.isFinite(ticket) || !Array.isArray(answers)) {
+    return json(res, 400, { error: 'bake needs a numeric ticket and an answers array' });
+  }
+
+  return json(res, 200, { verdict: verdictFor(Math.abs(ticket), answers) });
 }
 
 async function collectEvent(req, res) {

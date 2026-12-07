@@ -8,21 +8,26 @@
 import {
   asIngredientId,
   asQuestionId,
+  type ChosenAnswer,
   type GameConfig,
   type Ingredient,
   type IngredientId,
   type IngredientKind,
+  type Mistake,
   type Question,
+  type Verdict,
 } from './models.js';
 
 export type FailureKind =
   /** The request never produced a response. */
   | 'network'
+  /** No response arrived before the client gave up waiting. */
+  | 'timeout'
   /** A response arrived with a non-2xx status. */
   | 'http'
   /** The body was not JSON. */
   | 'malformed-json'
-  /** The body was JSON, but not a game configuration we understand. */
+  /** The body was JSON, but not a shape we understand. */
   | 'unexpected-definition';
 
 export interface ApiFailure {
@@ -88,6 +93,147 @@ export async function requestConfig(
   return parseConfig(body);
 }
 
+/** How long to wait for the kitchen before giving up and falling back. */
+const HINT_TIMEOUT_MS = 3000;
+const BAKE_TIMEOUT_MS = 5000;
+
+/**
+ * Fetches with a hard timeout. A response that never arrives is reported as
+ * its own failure kind, distinct from an immediate network or HTTP error.
+ */
+async function fetchWithTimeout(
+  fetchImpl: typeof fetch,
+  input: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<ApiResult<Response>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetchImpl(input, { ...init, signal: controller.signal });
+    return { ok: true, value: response };
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') {
+      return {
+        ok: false,
+        failure: { kind: 'timeout', message: 'The kitchen took too long to answer.' },
+      };
+    }
+    return {
+      ok: false,
+      failure: {
+        kind: 'network',
+        message: 'Could not reach the kitchen service.',
+        detail: error instanceof Error ? error.message : String(error),
+      },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Asks the server for the answer to one question. The result may be a legal
+ * option, an illegal one, or a failure: rules.ts is what decides whether a
+ * legal-shaped response is actually trustworthy.
+ */
+export async function requestHint(
+  endpoint: string,
+  ticketIndex: number,
+  questionId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApiResult<IngredientId>> {
+  const url = `${endpoint}?ticket=${encodeURIComponent(String(ticketIndex))}&question=${encodeURIComponent(questionId)}`;
+  const fetched = await fetchWithTimeout(fetchImpl, url, { headers: { accept: 'application/json' } }, HINT_TIMEOUT_MS);
+  if (!fetched.ok) return fetched;
+
+  const response = fetched.value;
+  if (!response.ok) {
+    return {
+      ok: false,
+      failure: {
+        kind: 'http',
+        message: `The hint request answered with ${response.status}.`,
+        status: response.status,
+      },
+    };
+  }
+
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    return {
+      ok: false,
+      failure: {
+        kind: 'malformed-json',
+        message: 'The hint response was not JSON.',
+        detail: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
+
+  const ingredient = isRecord(body) ? nonEmptyString(body['ingredient']) : null;
+  if (ingredient === null) {
+    return bad('the hint response did not name an ingredient');
+  }
+
+  return { ok: true, value: asIngredientId(ingredient) };
+}
+
+/**
+ * Submits every answer for scoring. The server is the only place that ever
+ * sees whether an answer was right, so this is the only way to find out.
+ */
+export async function requestVerdict(
+  endpoint: string,
+  ticketIndex: number,
+  answers: readonly ChosenAnswer[],
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApiResult<Verdict>> {
+  const fetched = await fetchWithTimeout(
+    fetchImpl,
+    endpoint,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ ticket: ticketIndex, answers }),
+    },
+    BAKE_TIMEOUT_MS,
+  );
+  if (!fetched.ok) return fetched;
+
+  const response = fetched.value;
+  if (!response.ok) {
+    return {
+      ok: false,
+      failure: {
+        kind: 'http',
+        message: `The oven answered with ${response.status}.`,
+        status: response.status,
+      },
+    };
+  }
+
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    return {
+      ok: false,
+      failure: {
+        kind: 'malformed-json',
+        message: 'The oven response was not JSON.',
+        detail: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
+
+  if (!isRecord(body)) return bad('the bake response is not an object');
+  return parseVerdict(body['verdict']);
+}
+
 /**
  * Validates an unknown body into a GameConfig. This is the only place a raw
  * string becomes a branded id.
@@ -110,6 +256,11 @@ export function parseConfig(body: unknown): ApiResult<GameConfig> {
   const note = body['note'];
   if (typeof note !== 'string') return bad('note must be a string');
 
+  const ticketIndex = body['ticketIndex'];
+  if (typeof ticketIndex !== 'number' || !Number.isInteger(ticketIndex) || ticketIndex < 0) {
+    return bad('ticketIndex must be a non-negative integer');
+  }
+
   const pantry = parsePantry(body['pantry']);
   if (typeof pantry === 'string') return bad(pantry);
 
@@ -121,7 +272,7 @@ export function parseConfig(body: unknown): ApiResult<GameConfig> {
 
   return {
     ok: true,
-    value: { version: 1, pizzeria, customer, note, base, pantry, questions },
+    value: { version: 1, pizzeria, customer, note, base, pantry, questions, ticketIndex },
   };
 }
 
@@ -256,15 +407,60 @@ function parseQuestion(
     options.push(match.id);
   }
 
-  const answer = nonEmptyString(entry['answer']);
-  if (answer === null) return `question "${id}" has no answer`;
+  return { id: asQuestionId(id), prompt, options };
+}
 
-  const chosen = options.find((option) => option === answer);
-  if (chosen === undefined) {
-    return `question "${id}" answers "${answer}", which is not one of its options`;
+/* ------------------------------------------------------------------ */
+/* verdict                                                              */
+/* ------------------------------------------------------------------ */
+
+function parseVerdict(entry: unknown): ApiResult<Verdict> {
+  if (!isRecord(entry)) return bad('the verdict is not an object');
+
+  const passed = entry['passed'];
+  if (typeof passed !== 'boolean') return bad('verdict.passed must be a boolean');
+
+  const correctCount = entry['correctCount'];
+  const total = entry['total'];
+  const score = entry['score'];
+  const passMark = entry['passMark'];
+  if (
+    typeof correctCount !== 'number' ||
+    typeof total !== 'number' ||
+    typeof score !== 'number' ||
+    typeof passMark !== 'number'
+  ) {
+    return bad('verdict counts and scores must be numbers');
   }
 
-  return { id: asQuestionId(id), prompt, options, answer: chosen };
+  const headline = nonEmptyString(entry['headline']);
+  if (headline === null) return bad('verdict.headline must be a non-empty string');
+
+  const rawMistakes = entry['mistakes'];
+  if (!Array.isArray(rawMistakes)) return bad('verdict.mistakes must be an array');
+
+  const mistakes: Mistake[] = [];
+  for (const raw of rawMistakes) {
+    if (!isRecord(raw)) return bad('a mistake must be an object');
+    const question = nonEmptyString(raw['question']);
+    const prompt = nonEmptyString(raw['prompt']);
+    const chosen = nonEmptyString(raw['chosen']);
+    const wanted = nonEmptyString(raw['wanted']);
+    if (question === null || prompt === null || chosen === null || wanted === null) {
+      return bad('a mistake is missing a field');
+    }
+    mistakes.push({
+      question: asQuestionId(question),
+      prompt,
+      chosen: asIngredientId(chosen),
+      wanted: asIngredientId(wanted),
+    });
+  }
+
+  return {
+    ok: true,
+    value: { passed, correctCount, total, score, passMark, mistakes, headline },
+  };
 }
 
 /* ------------------------------------------------------------------ */
