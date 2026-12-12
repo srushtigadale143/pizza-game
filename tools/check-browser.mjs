@@ -3,7 +3,10 @@
  *
  *   P2_URL=http://127.0.0.1:4182 npm run check:browser
  *
- * This starts no server. It points at one that is already up.
+ * This starts no server. It points at one that is already up. Talks to the
+ * server-authoritative session API (POST /api/sessions, then actions/hint/
+ * bake under /api/sessions/:id/...): GameEngine.Evaluate runs on the
+ * server now, never in this script or in the browser.
  */
 
 const base = (process.env.P2_URL ?? 'http://127.0.0.1:4182').replace(/\/$/, '');
@@ -36,10 +39,17 @@ async function main() {
   const script = await fetch(`${base}/dist/app.js`);
   check('the compiled entry point is served', script.ok, `status ${script.status}`);
 
-  const config = await fetch(`${base}/api/orders/reference`);
-  check('the game-data API answers', config.ok, `status ${config.status}`);
+  const created = await fetch(`${base}/api/sessions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ticket: 0 }),
+  });
+  check('the session API answers', created.ok, `status ${created.status}`);
 
-  const body = await config.json();
+  const session = await created.json();
+  const sessionId = session.sessionId;
+  const body = session.config;
+  check('the session names a session id', typeof sessionId === 'string' && sessionId.length > 0);
   check('the config names a pizzeria', typeof body.pizzeria === 'string');
   check('the config names a customer', typeof body.customer === 'string');
   check('the config offers a pantry', Array.isArray(body.pantry) && body.pantry.length > 0);
@@ -72,34 +82,61 @@ async function main() {
   );
   check('the config names a ticketIndex', typeof body.ticketIndex === 'number');
 
+  async function act(action) {
+    const response = await fetch(`${base}/api/sessions/${sessionId}/actions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(action),
+    });
+    return { response, body: await response.json() };
+  }
+
+  const sauce = await act({ type: 'place', ingredient: baseStack[0] });
+  check('placing the sauce is accepted', sauce.body.status === 'accepted', sauce.body.message);
+  const cheese = await act({ type: 'place', ingredient: baseStack[1] });
+  check('placing the cheese opens the quiz', cheese.body.state.phase === 'quiz');
+
   if (questions.length > 0) {
     const firstQuestion = questions[0];
-    const hint = await fetch(
-      `${base}/api/hint?ticket=${body.ticketIndex}&question=${encodeURIComponent(firstQuestion.id)}`,
-    );
+    const hint = await fetch(`${base}/api/sessions/${sessionId}/hint`, { method: 'POST' });
     check('the hint endpoint answers', hint.ok, `status ${hint.status}`);
     const hintBody = await hint.json();
     check(
-      'the hint names one of the question\'s own options',
-      firstQuestion.options?.includes(hintBody.ingredient),
+      'the hint names one of the question\'s own options, or declines to guess',
+      hintBody.state.hint === null || firstQuestion.options.includes(hintBody.state.hint.ingredient),
     );
 
-    const bake = await fetch(`${base}/api/orders/bake`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        ticket: body.ticketIndex,
-        answers: questions.map((question) => ({
-          question: question.id,
-          chosen: question.options[0],
-        })),
-      }),
-    });
+    let last;
+    for (const question of questions) {
+      last = await act({ type: 'answer', question: question.id, option: question.options[0] });
+    }
+    check('the last answer hands over to the oven', last.body.state.phase === 'ready');
+
+    const bake = await fetch(`${base}/api/sessions/${sessionId}/bake`, { method: 'POST' });
     check('the bake endpoint answers', bake.ok, `status ${bake.status}`);
     const bakeBody = await bake.json();
     check(
       'the bake endpoint returns a scored verdict',
-      typeof bakeBody.verdict?.passed === 'boolean' && typeof bakeBody.verdict?.score === 'number',
+      typeof bakeBody.state.verdict?.passed === 'boolean' && typeof bakeBody.state.verdict?.score === 'number',
+    );
+
+    const malformed = await fetch(`${base}/api/sessions/${sessionId}/actions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: 'not json',
+    });
+    check('malformed JSON is rejected, not crashed on', malformed.status === 400);
+
+    const afterComplete = await act({ type: 'place', ingredient: baseStack[0] });
+    check(
+      'an action after completion is rejected and the state is unchanged',
+      afterComplete.body.status === 'rejected' && afterComplete.body.state.phase === 'baked',
+    );
+
+    const reget = await (await fetch(`${base}/api/sessions/${sessionId}`)).json();
+    check(
+      'an independent GET agrees with the last response',
+      reget.state.phase === 'baked' && reget.state.verdict.score === bakeBody.state.verdict.score,
     );
   }
 

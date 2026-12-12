@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="PizzaGame.Api/PizzaGame.Api.csproj" />
+  <Project Path="PizzaGame.Core.Tests/PizzaGame.Core.Tests.csproj" />
+  <Project Path="PizzaGame.Core/PizzaGame.Core.csproj" />
+</Solution>

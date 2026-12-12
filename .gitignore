@@ -2,3 +2,10 @@ node_modules/
 dist/
 events.log.jsonl
 *.log
+
+# .NET build output
+bin/
+obj/
+
+# Retained session data (SQLite db, action-spans.jsonl) - never committed
+data/

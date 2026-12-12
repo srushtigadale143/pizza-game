@@ -1,0 +1,31 @@
+# Containerfile - the Pizza Maker API, built and released through Podman.
+#
+# Build context is the repo root (not PizzaGame.Api/), because the image also
+# carries public/ and dist/ - the untouched TypeScript browser, same as the
+# dev server always served. The retained database and logs live outside the
+# image entirely, in the /data volume: replacing the image on release or
+# recovery never touches them.
+#
+#   podman build -t pizza-game:<label> --build-arg RELEASE_LABEL=<label> \
+#       -f PizzaGame.Api/Containerfile .
+#   podman run -p 8080:8080 -v <workspace>/data:/data pizza-game:<label>
+
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+COPY PizzaGame.Core/ PizzaGame.Core/
+COPY PizzaGame.Api/ PizzaGame.Api/
+RUN dotnet publish PizzaGame.Api/PizzaGame.Api.csproj -c Release -o /app/publish
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+WORKDIR /app
+COPY --from=build /app/publish .
+COPY public/ ./public/
+COPY dist/ ./dist/
+
+ARG RELEASE_LABEL=known-good
+ENV RELEASE_LABEL=${RELEASE_LABEL}
+ENV ASPNETCORE_URLS=http://+:8080
+EXPOSE 8080
+VOLUME ["/data"]
+
+ENTRYPOINT ["dotnet", "PizzaGame.Api.dll", "--migrate", "true", "--workspace", "/data"]

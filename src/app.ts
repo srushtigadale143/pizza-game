@@ -1,84 +1,196 @@
 /**
  * app.ts - the play loop.
  *
- * load -> start -> dispatch -> record -> restart.
- * This is the only file that owns impure concerns: the network, the clock and
- * run identifiers. The rules stay untouched by all three.
+ * resume today's order -> dispatch -> record a perfect daily finish.
+ *
+ * Every action (place, answer, hint, bake) is now a real request to the
+ * session API: GameEngine.Evaluate runs on the server, against the state
+ * retained in SQLite, never against a copy held here. This file only ever
+ * renders whatever state the server sends back - it owns the network, the
+ * clock and the browser's one piece of retained identity (the session id
+ * in localStorage), but never the rules themselves.
  */
 
-import { requestConfig, requestHint, requestVerdict, type ApiFailure } from './api.js';
-import { GENRE } from './genre.js';
 import {
-  asRunId,
-  checkInvariants,
-  type ChosenAnswer,
-  type GameAction,
-  type GameConfig,
-  type GameState,
-  type QuestionId,
-  type RunId,
-} from './models.js';
-import { evaluate, initialState } from './rules.js';
+  createSession,
+  getSession,
+  postAction,
+  postBake,
+  postHint,
+  type ActionOutcome,
+  type ApiFailure,
+  type ApiResult,
+  type SessionSnapshot,
+} from './api.js';
+import { GENRE } from './genre.js';
+import { checkInvariants, type GameAction, type GameConfig, type GameState, type RunId } from './models.js';
+import { toneFor } from './present.js';
+import {
+  CHARACTERS,
+  EMPTY_CAMPAIGN,
+  campaignFromStorage,
+  completedOrderForDay,
+  dailyTicketIndex,
+  recordPerfectOrder,
+  withCharacter,
+  type CampaignProgress,
+} from './stats.js';
 import { recordEvent, snapshot, type GameEvent } from './telemetry.js';
 import {
   banner,
+  celebratePerfectOrder,
   connect,
   identify,
+  openCharacterPicker,
   paint,
+  paintDailyCompletion,
   paintFailure,
   paintLoading,
   playable,
-  reloadLabel,
+  setCharacter,
+  setDailyOrder,
   telemetryLine,
   text,
   type Shell,
 } from './view.js';
 
+/** Where the browser remembers which session to resume on reload. Never the state itself - only its address. */
+const SESSION_STORAGE_KEY = 'pizza-maker:session-id';
+const SESSION_DAY_STORAGE_KEY = 'pizza-maker:session-day';
+/** Local-only character and perfect daily completion marker. */
+const CAMPAIGN_STORAGE_KEY = 'pizza-maker:campaign';
+
 interface Session {
   readonly config: GameConfig;
   readonly state: GameState;
-  readonly runId: RunId;
+  readonly sessionId: RunId;
 }
 
 let shell: Shell;
-let config: GameConfig | null = null;
 let session: Session | null = null;
-let runCounter = 0;
+let sequence = 0;
+let campaign: CampaignProgress = EMPTY_CAMPAIGN;
+let hasCharacterChoice = false;
+let startingChapter = false;
+
+function loadCampaign(): CampaignProgress {
+  try {
+    const raw = window.localStorage.getItem(CAMPAIGN_STORAGE_KEY);
+    campaign = campaignFromStorage(raw);
+    hasCharacterChoice = hasSavedCharacter(raw);
+    return campaign;
+  } catch {
+    campaign = EMPTY_CAMPAIGN;
+    hasCharacterChoice = false;
+    return campaign;
+  }
+}
+
+function hasSavedCharacter(raw: string | null): boolean {
+  if (raw === null) return false;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === 'object' && parsed !== null && 'characterId' in parsed &&
+      CHARACTERS.some((character) => character.id === parsed.characterId);
+  } catch {
+    return false;
+  }
+}
+
+function saveCampaign(next: CampaignProgress): void {
+  campaign = next;
+  setCharacter(shell, campaign.characterId);
+  try {
+    window.localStorage.setItem(CAMPAIGN_STORAGE_KEY, JSON.stringify(campaign));
+  } catch {
+    // Campaign progress is a convenience; the server remains authoritative for each run.
+  }
+}
+
+function chooseCharacter(characterId: string): void {
+  saveCampaign(withCharacter(campaign, characterId));
+  hasCharacterChoice = true;
+}
 
 /* ------------------------------------------------------------------ */
-/* Load                                                                */
+/* Resume or start                                                     */
 /* ------------------------------------------------------------------ */
 
 /**
- * Fetches a ticket. When a run is already in progress the new customer takes
- * over immediately, so "Next customer" does exactly what it says.
+ * On first load, resumes the session the browser remembers if the server
+ * still has it; otherwise starts today's date-selected customer.
  */
-async function load(): Promise<void> {
+async function resumeOrStart(): Promise<void> {
+  paintLoading(shell);
+  const today = todayIso();
+  const ticketIndex = dailyTicketIndex(today);
+  const remembered = readRememberedSessionId();
+  const rememberedDay = readRememberedSessionDay();
+  const completed = completedOrderForDay(campaign, today, ticketIndex);
+
+  if (remembered !== null && rememberedDay === today) {
+    const restored = await getSession(GENRE.sessionsEndpoint, remembered);
+    if (restored.ok && restored.value.config.ticketIndex === ticketIndex) {
+      applySession(restored.value);
+      return;
+    }
+  }
+
+  if (completed !== null) {
+    session = null;
+    paintDailyCompletion(shell, completed);
+    playable(shell, { canPlay: false, canRetry: false, canRestart: true });
+    return;
+  }
+
+  forgetSessionId();
+  await startFresh(ticketIndex);
+}
+
+/** Starts today's customer as a new server-authoritative session. */
+async function startFresh(ticketIndex: number): Promise<void> {
+  if (startingChapter) return;
+  startingChapter = true;
   const hadSession = session !== null;
-
-  if (!hadSession) {
-    paintLoading(shell);
-  } else {
-    banner(shell, 'Taking the next order…', 'neutral');
+  banner(shell, 'Preparing today’s order…', 'neutral');
+  playable(shell, { canPlay: false, canRetry: false });
+  try {
+    const result = await createSession(GENRE.sessionsEndpoint, ticketIndex);
+    if (!result.ok) {
+      reportFailure(result.failure, hadSession);
+      return;
+    }
+    rememberSessionDay(todayIso());
+    applySession(result.value);
+  } finally {
+    startingChapter = false;
   }
+}
 
-  const result = await requestConfig(GENRE.referenceEndpoint);
-
-  if (!result.ok) {
-    reportFailure(result.failure, hadSession);
-    return;
+function applySession(snapshotValue: SessionSnapshot): void {
+  session = { config: snapshotValue.config, state: snapshotValue.state, sessionId: snapshotValue.sessionId };
+  rememberSessionId(snapshotValue.sessionId);
+  if (snapshotValue.state.phase === 'baked' && snapshotValue.state.verdict !== null) {
+    const restored = recordPerfectOrder(
+      campaign,
+      todayIso(),
+      snapshotValue.config.ticketIndex,
+      snapshotValue.state.verdict.correctCount,
+      snapshotValue.state.verdict.score,
+    );
+    if (restored !== campaign) saveCampaign(restored);
   }
-
-  config = result.value;
+  identify(shell, snapshotValue.config.customer);
+  setDailyOrder(shell, snapshotValue.config.customer);
   banner(shell, '', 'neutral');
-  reloadLabel(shell, 'Next customer');
+  render(startMessage(snapshotValue.config, snapshotValue.state), 'neutral');
+}
 
-  if (hadSession) {
-    start();
-    return;
+function startMessage(config: GameConfig, state: GameState): string {
+  if (state.sequence > 0 || state.phase !== 'base') {
+    return `Welcome back. Picking up where you left off, ${config.customer}.`;
   }
-
-  paintIdle(result.value);
+  return `Order up for ${config.customer}. Sauce goes down first.`;
 }
 
 function reportFailure(failure: ApiFailure, keptSession: boolean): void {
@@ -86,17 +198,15 @@ function reportFailure(failure: ApiFailure, keptSession: boolean): void {
   const detail = failure.detail ?? failure.message;
 
   paintFailure(shell, title, detail, keptSession);
-  reloadLabel(shell, 'Try loading again');
 
   if (keptSession && session !== null) {
     // The failed reload must not disturb the pizza already on the bench.
-    paint(shell, session.config, session.state);
+    paint(shell, session.config, session.state, campaign, todayIso());
     text(shell, 'No new order came through. Your current one is still live.', 'warn');
     playable(shell, {
       canPlay: session.state.phase !== 'baked',
-      canStart: false,
-      canRestart: true,
       canRetry: true,
+      canRestart: canRestartDailyOrder(),
     });
   }
 }
@@ -116,36 +226,73 @@ function titleFor(failure: ApiFailure): string {
   }
 }
 
-/** Loaded, but the player has not started a run yet. */
-function paintIdle(loaded: GameConfig): void {
-  paint(shell, loaded, initialState(loaded));
-  identify(shell, null);
-  text(shell, GENRE.summary, 'neutral');
-  playable(shell, { canPlay: false, canStart: true, canRestart: false, canRetry: true });
+function readRememberedSessionId(): string | null {
+  try {
+    return window.localStorage.getItem(SESSION_STORAGE_KEY);
+  } catch {
+    return null;
+  }
 }
 
-/* ------------------------------------------------------------------ */
-/* Start and restart                                                   */
-/* ------------------------------------------------------------------ */
-
-function start(): void {
-  if (config === null) return;
-
-  runCounter += 1;
-  session = {
-    config,
-    state: initialState(config),
-    runId: asRunId(`run-${stamp()}-${String(runCounter).padStart(2, '0')}`),
-  };
-
-  identify(shell, session.runId);
-  banner(shell, '', 'neutral');
-  render(`Order up for ${config.customer}. Sauce goes down first.`, 'neutral');
+function rememberSessionId(sessionId: RunId): void {
+  try {
+    window.localStorage.setItem(SESSION_STORAGE_KEY, sessionId);
+  } catch {
+    // Storage can be unavailable (private browsing, quota); resuming on
+    // reload is a convenience, not a correctness requirement, so this is
+    // simply not fatal.
+  }
 }
 
-/** A restart is always a fresh initial state, never a mutated completed one. */
-function restart(): void {
-  start();
+function forgetSessionId(): void {
+  try {
+    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    window.localStorage.removeItem(SESSION_DAY_STORAGE_KEY);
+  } catch {
+    // See rememberSessionId.
+  }
+}
+
+function readRememberedSessionDay(): string | null {
+  try {
+    return window.localStorage.getItem(SESSION_DAY_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function rememberSessionDay(day: string): void {
+  try {
+    window.localStorage.setItem(SESSION_DAY_STORAGE_KEY, day);
+  } catch {
+    // The active server session still works for this tab.
+  }
+}
+
+function canRestartDailyOrder(): boolean {
+  const hasOrder = session !== null ||
+    completedOrderForDay(campaign, todayIso(), dailyTicketIndex(todayIso())) !== null;
+  return hasOrder && session?.state.phase !== 'baking';
+}
+
+function retryDailyOrder(): void {
+  if (!canRestartDailyOrder()) return;
+  const today = todayIso();
+  const ticketIndex = dailyTicketIndex(today);
+  void startFresh(ticketIndex);
+}
+
+async function retryCurrentSession(): Promise<void> {
+  if (session === null) {
+    await resumeOrStart();
+    return;
+  }
+  const result = await getSession(GENRE.sessionsEndpoint, session.sessionId);
+  if (!result.ok) {
+    reportFailure(result.failure, true);
+    return;
+  }
+  applySession(result.value);
 }
 
 /* ------------------------------------------------------------------ */
@@ -154,84 +301,90 @@ function restart(): void {
 
 function dispatch(action: GameAction): void {
   if (session === null) return;
+  void performAction(action);
+}
 
+async function performAction(action: GameAction): Promise<void> {
+  if (session === null) return;
+  const sessionId = session.sessionId;
   const before = session.state;
   const activeConfig = session.config;
-  const runId = session.runId;
-  const result = evaluate(activeConfig, before, action);
 
-  const broken = checkInvariants(activeConfig, result.state);
+  // Locked while the request is in flight: every action is a real round
+  // trip now, so there is no optimistic local update to show in the
+  // meantime, only a state the server has not yet confirmed.
+  playable(shell, { canPlay: false, canRetry: false });
+
+  const outcome = await send(sessionId, action);
+
+  if (session === null || session.sessionId !== sessionId) return; // the run moved on; discard a stale reply
+
+  if (!outcome.ok) {
+    render(before.phase === 'baked' ? 'Served.' : 'No reply from the kitchen - try again.', 'bad');
+    banner(shell, `${titleFor(outcome.failure)} ${outcome.failure.detail ?? outcome.failure.message}`, 'bad');
+    return;
+  }
+
+  session = { ...session, state: outcome.value.state };
+
+  const broken = checkInvariants(activeConfig, session.state);
   if (broken.length > 0) {
     banner(shell, `Rule bug: ${broken.join('; ')}`, 'bad');
   }
 
-  session = { ...session, state: result.state };
+  if (outcome.value.effect === 'baked' && session.state.verdict !== null) {
+    saveCampaign(recordPerfectOrder(
+      campaign,
+      todayIso(),
+      session.config.ticketIndex,
+      session.state.verdict.correctCount,
+      session.state.verdict.score,
+    ));
+  }
 
   // Accepted answers stay deliberately neutral: the player learns nothing
-  // about correctness until the pizza comes out of the oven.
-  const tone = result.status === 'rejected' ? 'bad' : 'good';
-  render(result.message, tone);
+  // about correctness until the pizza comes out of the oven. An accepted
+  // outcome that came back empty-handed (no hint, a bake that had to be
+  // retried) is not a win either, so it gets its own, non-"good" tone.
+  render(outcome.value.message, toneFor(outcome.value));
+  if (before.phase !== 'baked' && outcome.value.effect === 'baked' &&
+      session.state.verdict?.passed === true && session.state.verdict.correctCount === 4 &&
+      session.state.verdict.score === 20) {
+    celebratePerfectOrder(shell);
+  }
 
+  sequence += 1;
   void report({
     name: 'pizza.action',
-    runId: session.runId,
-    sequence: result.state.sequence,
+    runId: sessionId,
+    sequence,
     action,
-    acceptance: result.status,
-    outcome: result.status === 'accepted' ? result.effect : result.reason,
+    acceptance: outcome.value.status,
+    outcome: outcome.value.status === 'accepted' ? (outcome.value.effect ?? '') : (outcome.value.reason ?? ''),
     before: snapshot(before),
-    after: snapshot(result.state),
+    after: snapshot(outcome.value.state),
     at: new Date().toISOString(),
   });
-
-  if (result.status !== 'accepted') return;
-
-  // The two round trips: accepting the request only opens it; here is where
-  // the network call actually happens, and its result is fed back in as its
-  // own action once it arrives.
-  if (action.type === 'request-hint') {
-    void confirmHint(activeConfig, runId, action.question);
-  }
-  if (action.type === 'bake') {
-    void confirmBake(activeConfig, runId, result.state.answers);
-  }
 }
 
-/**
- * Asks the server for the hint, then applies whatever it said. If the run has
- * moved on by the time the reply arrives - a restart, a new customer - the
- * reply is simply discarded rather than applied to a state it no longer
- * belongs to.
- */
-async function confirmHint(usedConfig: GameConfig, runId: RunId, question: QuestionId): Promise<void> {
-  const result = await requestHint(GENRE.hintEndpoint, usedConfig.ticketIndex, question);
-
-  if (session === null || session.runId !== runId) return;
-
-  dispatch({
-    type: 'hint-resolved',
-    question,
-    ingredient: result.ok ? result.value : null,
-  });
-}
-
-/**
- * Submits the order for scoring, then applies the verdict or the failure
- * fallback. Discarded the same way as a stale hint reply.
- */
-async function confirmBake(
-  usedConfig: GameConfig,
-  runId: RunId,
-  answers: readonly ChosenAnswer[],
-): Promise<void> {
-  const result = await requestVerdict(GENRE.bakeEndpoint, usedConfig.ticketIndex, answers);
-
-  if (session === null || session.runId !== runId) return;
-
-  if (result.ok) {
-    dispatch({ type: 'verdict-received', verdict: result.value });
-  } else {
-    dispatch({ type: 'bake-failed' });
+function send(sessionId: string, action: GameAction): Promise<ApiResult<ActionOutcome>> {
+  switch (action.type) {
+    case 'place':
+    case 'answer':
+      return postAction(GENRE.sessionsEndpoint, sessionId, action);
+    case 'request-hint':
+      return postHint(GENRE.sessionsEndpoint, sessionId);
+    case 'bake':
+      return postBake(GENRE.sessionsEndpoint, sessionId);
+    case 'hint-resolved':
+    case 'verdict-received':
+    case 'bake-failed': {
+      // The server now runs both ends of these two-step conversations
+      // itself (see postHint/postBake): the view never dispatches these
+      // directly.
+      const failure: ApiFailure = { kind: 'unexpected-definition', message: 'not a client action' };
+      return Promise.resolve({ ok: false, failure });
+    }
   }
 }
 
@@ -254,20 +407,15 @@ async function report(event: GameEvent): Promise<void> {
 function render(message: string, tone: 'neutral' | 'good' | 'bad' | 'warn'): void {
   if (session === null) return;
 
-  paint(shell, session.config, session.state);
+  paint(shell, session.config, session.state, campaign, todayIso());
   text(shell, message, tone);
 
   const finished = session.state.phase === 'baked';
   playable(shell, {
     canPlay: !finished,
-    canStart: false,
-    canRestart: true,
-    canRetry: true,
+    canRetry: false,
+    canRestart: canRestartDailyOrder(),
   });
-}
-
-function stamp(): string {
-  return new Date().toISOString().slice(11, 19).replace(/:/g, '');
 }
 
 /* ------------------------------------------------------------------ */
@@ -277,12 +425,24 @@ function stamp(): string {
 function boot(): void {
   shell = connect({
     onAction: dispatch,
-    onStart: start,
-    onRestart: restart,
-    onRetryLoad: () => void load(),
+    onRetryLoad: () => void retryCurrentSession(),
+    onRetryDailyOrder: retryDailyOrder,
+    onCharacterSelect: chooseCharacter,
   });
 
-  void load();
+  loadCampaign();
+  setDailyOrder(shell, 'Preparing today’s order');
+  setCharacter(shell, campaign.characterId, hasCharacterChoice);
+  if (!hasCharacterChoice) openCharacterPicker(true);
+
+  void resumeOrStart();
 }
 
 boot();
+
+function todayIso(): string {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${now.getFullYear()}-${month}-${day}`;
+}

@@ -8,13 +8,20 @@
 import {
   asIngredientId,
   asQuestionId,
+  asRunId,
   type ChosenAnswer,
+  type GameAction,
   type GameConfig,
+  type GameState,
+  type HintRecord,
   type Ingredient,
   type IngredientId,
   type IngredientKind,
   type Mistake,
+  type Phase,
+  type PlacedLayer,
   type Question,
+  type RunId,
   type Verdict,
 } from './models.js';
 
@@ -44,58 +51,10 @@ export type ApiResult<T> =
 /** How many options every question must offer. */
 export const OPTIONS_PER_QUESTION = 4;
 
-/** Same-origin only. A relative path keeps the browser's host. */
-export async function requestConfig(
-  endpoint: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<ApiResult<GameConfig>> {
-  let response: Response;
-  try {
-    response = await fetchImpl(endpoint, {
-      headers: { accept: 'application/json' },
-    });
-  } catch (error) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'network',
-        message: 'Could not reach the kitchen service.',
-        detail: error instanceof Error ? error.message : String(error),
-      },
-    };
-  }
-
-  if (!response.ok) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'http',
-        message: `The kitchen service answered with ${response.status}.`,
-        status: response.status,
-      },
-    };
-  }
-
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch (error) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'malformed-json',
-        message: 'The kitchen service sent something that is not JSON.',
-        detail: error instanceof Error ? error.message : String(error),
-      },
-    };
-  }
-
-  return parseConfig(body);
-}
-
 /** How long to wait for the kitchen before giving up and falling back. */
-const HINT_TIMEOUT_MS = 3000;
+const HINT_TIMEOUT_MS = 4000;
 const BAKE_TIMEOUT_MS = 5000;
+const DEFAULT_TIMEOUT_MS = 5000;
 
 /**
  * Fetches with a hard timeout. A response that never arrives is reported as
@@ -134,32 +93,39 @@ async function fetchWithTimeout(
 }
 
 /**
- * Asks the server for the answer to one question. The result may be a legal
- * option, an illegal one, or a failure: rules.ts is what decides whether a
- * legal-shaped response is actually trustworthy.
+ * A session snapshot: the server-authoritative config and state for one
+ * run, as returned by POST /api/sessions (new) or GET /api/sessions/:id
+ * (reload).
  */
-export async function requestHint(
-  endpoint: string,
-  ticketIndex: number,
-  questionId: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<ApiResult<IngredientId>> {
-  const url = `${endpoint}?ticket=${encodeURIComponent(String(ticketIndex))}&question=${encodeURIComponent(questionId)}`;
-  const fetched = await fetchWithTimeout(fetchImpl, url, { headers: { accept: 'application/json' } }, HINT_TIMEOUT_MS);
+export interface SessionSnapshot {
+  readonly requestId: string;
+  readonly sessionId: RunId;
+  readonly config: GameConfig;
+  readonly state: GameState;
+}
+
+/**
+ * What every action/hint/bake call returns: whether the GameEngine accepted
+ * it, the resulting state (unchanged, by reference-equal construction on
+ * the server, when rejected), and a requestId to trace it by.
+ */
+export interface ActionOutcome {
+  readonly requestId: string;
+  readonly sessionId: RunId;
+  readonly status: 'accepted' | 'rejected';
+  readonly effect: string | null;
+  readonly reason: string | null;
+  readonly message: string;
+  readonly state: GameState;
+}
+
+async function parseJsonResponse(
+  fetched: ApiResult<Response>,
+  failureNoun: string,
+): Promise<ApiResult<unknown>> {
   if (!fetched.ok) return fetched;
 
   const response = fetched.value;
-  if (!response.ok) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'http',
-        message: `The hint request answered with ${response.status}.`,
-        status: response.status,
-      },
-    };
-  }
-
   let body: unknown;
   try {
     body = await response.json();
@@ -168,70 +134,168 @@ export async function requestHint(
       ok: false,
       failure: {
         kind: 'malformed-json',
-        message: 'The hint response was not JSON.',
+        message: `The ${failureNoun} response was not JSON.`,
         detail: error instanceof Error ? error.message : String(error),
       },
     };
   }
 
-  const ingredient = isRecord(body) ? nonEmptyString(body['ingredient']) : null;
-  if (ingredient === null) {
-    return bad('the hint response did not name an ingredient');
+  if (!response.ok) {
+    const detail = isRecord(body) ? nonEmptyString(body['error']) : null;
+    return {
+      ok: false,
+      failure: {
+        kind: 'http',
+        message: `The ${failureNoun} answered with ${response.status}.`,
+        status: response.status,
+        ...(detail === null ? {} : { detail }),
+      },
+    };
   }
 
-  return { ok: true, value: asIngredientId(ingredient) };
+  return { ok: true, value: body };
 }
 
-/**
- * Submits every answer for scoring. The server is the only place that ever
- * sees whether an answer was right, so this is the only way to find out.
- */
-export async function requestVerdict(
+function parseSessionSnapshot(body: unknown): ApiResult<SessionSnapshot> {
+  if (!isRecord(body)) return bad('the session response is not an object');
+
+  const requestId = nonEmptyString(body['requestId']);
+  const sessionId = nonEmptyString(body['sessionId']);
+  if (requestId === null || sessionId === null) return bad('the session response has no id');
+
+  const config = parseConfig(body['config']);
+  if (!config.ok) return config;
+
+  const state = parseGameState(body['state']);
+  if (!state.ok) return state;
+
+  return { ok: true, value: { requestId, sessionId: asRunId(sessionId), config: config.value, state: state.value } };
+}
+
+function parseActionOutcome(body: unknown): ApiResult<ActionOutcome> {
+  if (!isRecord(body)) return bad('the action response is not an object');
+
+  const requestId = nonEmptyString(body['requestId']);
+  const sessionId = nonEmptyString(body['sessionId']);
+  const status = body['status'];
+  const message = body['message'];
+  if (requestId === null || sessionId === null) return bad('the action response has no id');
+  if (status !== 'accepted' && status !== 'rejected') return bad('the action response has no status');
+  if (typeof message !== 'string') return bad('the action response has no message');
+
+  const state = parseGameState(body['state']);
+  if (!state.ok) return state;
+
+  return {
+    ok: true,
+    value: {
+      requestId,
+      sessionId: asRunId(sessionId),
+      status,
+      effect: typeof body['effect'] === 'string' ? body['effect'] : null,
+      reason: typeof body['reason'] === 'string' ? body['reason'] : null,
+      message,
+      state: state.value,
+    },
+  };
+}
+
+/** Starts a fresh session. ticketIndex null leaves the server to rotate one. */
+export async function createSession(
   endpoint: string,
-  ticketIndex: number,
-  answers: readonly ChosenAnswer[],
+  ticketIndex: number | null,
   fetchImpl: typeof fetch = fetch,
-): Promise<ApiResult<Verdict>> {
+): Promise<ApiResult<SessionSnapshot>> {
   const fetched = await fetchWithTimeout(
     fetchImpl,
     endpoint,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ ticket: ticketIndex, answers }),
+      body: JSON.stringify(ticketIndex === null ? {} : { ticket: ticketIndex }),
     },
+    DEFAULT_TIMEOUT_MS,
+  );
+  const parsed = await parseJsonResponse(fetched, 'kitchen service');
+  if (!parsed.ok) return parsed;
+  return parseSessionSnapshot(parsed.value);
+}
+
+/** Reloads a session by id - what a page refresh uses to resume, not restart. */
+export async function getSession(
+  endpoint: string,
+  sessionId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApiResult<SessionSnapshot>> {
+  const fetched = await fetchWithTimeout(
+    fetchImpl,
+    `${endpoint}/${encodeURIComponent(sessionId)}`,
+    { headers: { accept: 'application/json' } },
+    DEFAULT_TIMEOUT_MS,
+  );
+  const parsed = await parseJsonResponse(fetched, 'kitchen service');
+  if (!parsed.ok) return parsed;
+  return parseSessionSnapshot(parsed.value);
+}
+
+/** place/answer: straight through to GameEngine, no two-step network conversation of its own. */
+export async function postAction(
+  endpoint: string,
+  sessionId: string,
+  action: GameAction,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApiResult<ActionOutcome>> {
+  const fetched = await fetchWithTimeout(
+    fetchImpl,
+    `${endpoint}/${encodeURIComponent(sessionId)}/actions`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify(action),
+    },
+    DEFAULT_TIMEOUT_MS,
+  );
+  const parsed = await parseJsonResponse(fetched, 'kitchen service');
+  if (!parsed.ok) return parsed;
+  return parseActionOutcome(parsed.value);
+}
+
+/**
+ * Asks the kitchen for a hint on the question now on the table. The server
+ * runs the whole two-step conversation (request, then the simulated model,
+ * then resolve) in one round trip.
+ */
+export async function postHint(
+  endpoint: string,
+  sessionId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApiResult<ActionOutcome>> {
+  const fetched = await fetchWithTimeout(
+    fetchImpl,
+    `${endpoint}/${encodeURIComponent(sessionId)}/hint`,
+    { method: 'POST', headers: { accept: 'application/json' } },
+    HINT_TIMEOUT_MS,
+  );
+  const parsed = await parseJsonResponse(fetched, 'hint request');
+  if (!parsed.ok) return parsed;
+  return parseActionOutcome(parsed.value);
+}
+
+/** Submits the order for scoring - Bake, then the verdict, then VerdictReceived, in one call. */
+export async function postBake(
+  endpoint: string,
+  sessionId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ApiResult<ActionOutcome>> {
+  const fetched = await fetchWithTimeout(
+    fetchImpl,
+    `${endpoint}/${encodeURIComponent(sessionId)}/bake`,
+    { method: 'POST', headers: { accept: 'application/json' } },
     BAKE_TIMEOUT_MS,
   );
-  if (!fetched.ok) return fetched;
-
-  const response = fetched.value;
-  if (!response.ok) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'http',
-        message: `The oven answered with ${response.status}.`,
-        status: response.status,
-      },
-    };
-  }
-
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch (error) {
-    return {
-      ok: false,
-      failure: {
-        kind: 'malformed-json',
-        message: 'The oven response was not JSON.',
-        detail: error instanceof Error ? error.message : String(error),
-      },
-    };
-  }
-
-  if (!isRecord(body)) return bad('the bake response is not an object');
-  return parseVerdict(body['verdict']);
+  const parsed = await parseJsonResponse(fetched, 'oven');
+  if (!parsed.ok) return parsed;
+  return parseActionOutcome(parsed.value);
 }
 
 /**
@@ -460,6 +524,112 @@ function parseVerdict(entry: unknown): ApiResult<Verdict> {
   return {
     ok: true,
     value: { passed, correctCount, total, score, passMark, mistakes, headline },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* game state                                                           */
+/* ------------------------------------------------------------------ */
+
+const PHASES: readonly Phase[] = ['base', 'quiz', 'ready', 'baking', 'baked'];
+
+function isPhase(value: unknown): value is Phase {
+  return typeof value === 'string' && (PHASES as readonly string[]).includes(value);
+}
+
+function parsePlacedLayer(entry: unknown): PlacedLayer | string {
+  if (!isRecord(entry)) return 'a layer must be an object';
+  const ingredient = nonEmptyString(entry['ingredient']);
+  const position = entry['position'];
+  const source = entry['source'];
+  if (ingredient === null) return 'a layer must name an ingredient';
+  if (typeof position !== 'number' || !Number.isInteger(position)) return 'a layer position must be an integer';
+  if (source !== 'base' && source !== 'answer') return 'a layer source must be "base" or "answer"';
+  return { ingredient: asIngredientId(ingredient), position, source };
+}
+
+function parseChosenAnswer(entry: unknown): ChosenAnswer | string {
+  if (!isRecord(entry)) return 'an answer must be an object';
+  const question = nonEmptyString(entry['question']);
+  const chosen = nonEmptyString(entry['chosen']);
+  if (question === null || chosen === null) return 'an answer is missing a field';
+  return { question: asQuestionId(question), chosen: asIngredientId(chosen) };
+}
+
+function parseHintRecord(entry: unknown): ApiResult<HintRecord | null> {
+  if (entry === null || entry === undefined) return { ok: true, value: null };
+  if (!isRecord(entry)) return bad('state.hint must be null or an object');
+  const question = nonEmptyString(entry['question']);
+  const ingredient = nonEmptyString(entry['ingredient']);
+  if (question === null || ingredient === null) return bad('state.hint is missing a field');
+  return { ok: true, value: { question: asQuestionId(question), ingredient: asIngredientId(ingredient) } };
+}
+
+/**
+ * Validates the server's GameState the same way parseConfig validates its
+ * GameConfig: this only checks shape and types. checkInvariants (models.ts)
+ * is what checks the state actually makes sense once it is parsed.
+ */
+export function parseGameState(entry: unknown): ApiResult<GameState> {
+  if (!isRecord(entry)) return bad('the state is not an object');
+
+  const phase = entry['phase'];
+  if (!isPhase(phase)) return bad(`state.phase "${String(phase)}" is not a known phase`);
+
+  const rawLayers = entry['layers'];
+  if (!Array.isArray(rawLayers)) return bad('state.layers must be an array');
+  const layers: PlacedLayer[] = [];
+  for (const raw of rawLayers) {
+    const layer = parsePlacedLayer(raw);
+    if (typeof layer === 'string') return bad(layer);
+    layers.push(layer);
+  }
+
+  const questionIndex = entry['questionIndex'];
+  if (typeof questionIndex !== 'number' || !Number.isInteger(questionIndex) || questionIndex < 0) {
+    return bad('state.questionIndex must be a non-negative integer');
+  }
+
+  const rawAnswers = entry['answers'];
+  if (!Array.isArray(rawAnswers)) return bad('state.answers must be an array');
+  const answers: ChosenAnswer[] = [];
+  for (const raw of rawAnswers) {
+    const answer = parseChosenAnswer(raw);
+    if (typeof answer === 'string') return bad(answer);
+    answers.push(answer);
+  }
+
+  const sequence = entry['sequence'];
+  if (typeof sequence !== 'number' || !Number.isInteger(sequence) || sequence < 0) {
+    return bad('state.sequence must be a non-negative integer');
+  }
+
+  const rawVerdict = entry['verdict'];
+  const verdict = rawVerdict === null || rawVerdict === undefined ? { ok: true as const, value: null } : parseVerdict(rawVerdict);
+  if (!verdict.ok) return verdict;
+
+  const hint = parseHintRecord(entry['hint']);
+  if (!hint.ok) return hint;
+
+  const rawHintPending = entry['hintPending'];
+  const hintPending =
+    rawHintPending === null || rawHintPending === undefined ? null : nonEmptyString(rawHintPending);
+  if (rawHintPending !== null && rawHintPending !== undefined && hintPending === null) {
+    return bad('state.hintPending must be null or a non-empty string');
+  }
+
+  return {
+    ok: true,
+    value: {
+      phase,
+      layers,
+      questionIndex,
+      answers,
+      sequence,
+      verdict: verdict.value,
+      hint: hint.value,
+      hintPending: hintPending === null ? null : asQuestionId(hintPending),
+    },
   };
 }
 

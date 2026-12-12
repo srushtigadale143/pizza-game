@@ -1,5 +1,11 @@
 # Evidence
 
+**Historical P2/P3 evidence.** The December 7 transcripts below are preserved
+unchanged; their Node host, API routes, storage, release commands and test counts
+do not describe the current integrated game. Current Section 2 evidence is in
+[evidence-index.md](./evidence-index.md#section-2--game-design--showcase-criteria),
+with launch instructions in [README.md](./README.md).
+
 Verification run on 2026-12-07, against commit `6767a40` (working tree, hint
 button included), Node v24.22.1, on the local dev machine.
 
@@ -195,3 +201,19 @@ were captured here.
 No parts of this feature were implemented by the author without AI
 assistance - the author's own role was directing scope, asking clarifying
 questions, and approving each step, not writing code directly.
+
+## Section 2 close-out (2026-12-12)
+
+The current game uses the ASP.NET Core/C# session API and SQLite, not the
+historical Node host above. The final daily flow has exactly one result retry
+after every bake, including 20/20. Perfection shows a polished score dashboard,
+short fanfare, and inward confetti from both screen edges; the story starts only
+through **View the video**. Reload does not replay the celebration and resumes a
+retry in progress.
+
+The learner confirmed audio playback and approved the final refinements.
+The AI assistant using Copilot SDK in VS Code implemented the changes and
+verified 95 frontend tests, 26 integrated smoke checks, and live UI/audio checks.
+Section 2 implementation/documentation are complete; independent showcase
+feedback, peer replay, solo demonstration and final release remain separately
+labelled limitations/tasks, not fabricated completions.

@@ -24,12 +24,12 @@ export const GENRE = {
   id: GENRE_ID,
   title: 'Pizza Maker',
   subtitle: 'Order Ticket',
-  /** The endpoint that supplies the shift's configuration. */
-  referenceEndpoint: '/api/orders/reference',
-  /** The one legal way to learn an answer before the oven. */
-  hintEndpoint: '/api/hint',
-  /** Where a finished order is submitted for scoring. */
-  bakeEndpoint: '/api/orders/bake',
+  /**
+   * The server-authoritative session base path: POST creates, GET :id
+   * reloads, and every action/hint/bake call is a sub-path under one of
+   * these ids.
+   */
+  sessionsEndpoint: '/api/sessions',
   /** Where a recorded event is sent. */
   collectorEndpoint: '/api/events',
   summary:
@@ -78,10 +78,10 @@ function actionPanel(config: GameConfig, state: GameState): Panel {
       action: { type: 'request-hint', question: question.id } as const,
       label: hintPending ? 'Hint…' : 'Hint',
       hint: hintSpent
-        ? 'Already spent this shift.'
+        ? 'Already used on this order.'
         : hintPending
           ? 'Asking the kitchen…'
-          : 'Ask the kitchen for this answer. Once a shift.',
+          : 'Reveal this answer. Once per order; no points deducted.',
       disabled: hintSpent || hintPending,
     };
 
@@ -160,7 +160,7 @@ function ovenPanel(config: GameConfig, state: GameState): Panel {
         {
           action: { type: 'bake' } as const,
           label: 'Bake the pizza',
-          hint: 'This one is done. Try again, or take the next customer.',
+          hint: 'This chapter is complete.',
           disabled: true,
         },
       ],

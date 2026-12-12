@@ -17,7 +17,7 @@ import { describe, it } from 'node:test';
 
 import { checkInvariants, totalLayers } from '../dist/models.js';
 import { evaluate, initialState } from '../dist/rules.js';
-import { requestConfig, requestHint, requestVerdict } from '../dist/api.js';
+import { createSession, postBake, postHint } from '../dist/api.js';
 import {
   BAKE,
   LAY_BASE,
@@ -116,12 +116,23 @@ describe('a two-question ticket', () => {
   });
 });
 
-describe('api failure handling', () => {
+describe('session failure handling', () => {
   const stub = (handler) => async () => handler();
+  const freshState = () => ({
+    phase: 'base',
+    layers: [],
+    questionIndex: 0,
+    answers: [],
+    sequence: 0,
+    verdict: null,
+    hint: null,
+    hintPending: null,
+  });
 
   it('reports a network failure without throwing', async () => {
-    const result = await requestConfig(
-      '/api/orders/reference',
+    const result = await createSession(
+      '/api/sessions',
+      null,
       stub(() => {
         throw new TypeError('Failed to fetch');
       }),
@@ -133,8 +144,9 @@ describe('api failure handling', () => {
   });
 
   it('reports an HTTP failure with its status', async () => {
-    const result = await requestConfig(
-      '/api/orders/reference',
+    const result = await createSession(
+      '/api/sessions',
+      null,
       stub(() => ({ ok: false, status: 503, json: async () => ({}) })),
     );
 
@@ -144,8 +156,9 @@ describe('api failure handling', () => {
   });
 
   it('reports malformed JSON separately from an unexpected definition', async () => {
-    const malformed = await requestConfig(
-      '/api/orders/reference',
+    const malformed = await createSession(
+      '/api/sessions',
+      null,
       stub(() => ({
         ok: true,
         status: 200,
@@ -155,49 +168,86 @@ describe('api failure handling', () => {
       })),
     );
 
-    const unexpected = await requestConfig(
-      '/api/orders/reference',
-      stub(() => ({ ok: true, status: 200, json: async () => ({ version: 1 }) })),
+    const unexpected = await createSession(
+      '/api/sessions',
+      null,
+      stub(() => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ requestId: 'r1', sessionId: 's1', config: { version: 1 }, state: freshState() }),
+      })),
     );
 
     assert.equal(malformed.failure.kind, 'malformed-json');
     assert.equal(unexpected.failure.kind, 'unexpected-definition');
   });
 
-  it('returns a validated config on success, with no answer anywhere in it', async () => {
-    const result = await requestConfig(
-      '/api/orders/reference',
+  it('returns a validated session on success, with no answer anywhere in its config', async () => {
+    const result = await createSession(
+      '/api/sessions',
+      null,
       stub(() => ({
         ok: true,
         status: 200,
-        json: async () => structuredClone(SHORT_CONFIG),
+        json: async () => ({
+          requestId: 'r1',
+          sessionId: 's1',
+          config: structuredClone(SHORT_CONFIG),
+          state: freshState(),
+        }),
       })),
     );
 
     assert.equal(result.ok, true);
-    assert.equal(result.value.customer, 'Theo, table 7');
-    assert.equal(result.value.questions.length, 2);
-    assert.ok(!JSON.stringify(result.value).includes('answer'));
+    assert.equal(result.value.sessionId, 's1');
+    assert.equal(result.value.config.customer, 'Theo, table 7');
+    assert.equal(result.value.config.questions.length, 2);
+    assert.ok(!JSON.stringify(result.value.config).includes('answer'));
   });
 });
 
-describe('api hint requests', () => {
+describe('session hint requests', () => {
   const stub = (handler) => async () => handler();
+  const pendingState = {
+    phase: 'quiz',
+    layers: [
+      { ingredient: 'sauce', position: 0, source: 'base' },
+      { ingredient: 'mozzarella', position: 1, source: 'base' },
+    ],
+    questionIndex: 0,
+    answers: [],
+    sequence: 2,
+    verdict: null,
+    hint: null,
+    hintPending: null,
+  };
 
-  it('returns the named ingredient on a legal-shaped reply', async () => {
-    const result = await requestHint(
-      '/api/hint',
-      0,
-      'h1',
-      stub(() => ({ ok: true, status: 200, json: async () => ({ ingredient: 'pepperoni' }) })),
+  it('returns the state the server resolved the hint into, on a legal-shaped reply', async () => {
+    const result = await postHint(
+      '/api/sessions',
+      's1',
+      stub(() => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          requestId: 'r1',
+          sessionId: 's1',
+          status: 'accepted',
+          effect: 'hint-confirmed',
+          reason: null,
+          message: 'Hint confirmed: the customer means pepperoni.',
+          state: { ...pendingState, hint: { question: 'h1', ingredient: 'pepperoni' } },
+        }),
+      })),
     );
 
     assert.equal(result.ok, true);
-    assert.equal(result.value, 'pepperoni');
+    assert.equal(result.value.effect, 'hint-confirmed');
+    assert.deepEqual(result.value.state.hint, { question: 'h1', ingredient: 'pepperoni' });
   });
 
   it('reports a timeout distinctly from a network failure', async () => {
-    const result = await requestHint('/api/hint', 0, 'h1', async () => {
+    const result = await postHint('/api/sessions', 's1', async () => {
       const error = new Error('aborted');
       error.name = 'AbortError';
       throw error;
@@ -208,10 +258,9 @@ describe('api hint requests', () => {
   });
 
   it('reports an HTTP failure from the hint endpoint', async () => {
-    const result = await requestHint(
-      '/api/hint',
-      0,
-      'h1',
+    const result = await postHint(
+      '/api/sessions',
+      's1',
       stub(() => ({ ok: false, status: 503, json: async () => ({}) })),
     );
 
@@ -220,49 +269,85 @@ describe('api hint requests', () => {
     assert.equal(result.failure.status, 503);
   });
 
-  it('does not itself reject an illegal-but-well-formed ingredient: that is rules.ts\'s job', async () => {
-    const result = await requestHint(
-      '/api/hint',
-      0,
-      'h1',
-      stub(() => ({ ok: true, status: 200, json: async () => ({ ingredient: 'anchovy' }) })),
+  it('passes through a hint-unavailable fallback exactly as the server decided it, without re-validating', async () => {
+    const result = await postHint(
+      '/api/sessions',
+      's1',
+      stub(() => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          requestId: 'r1',
+          sessionId: 's1',
+          status: 'accepted',
+          effect: 'hint-unavailable',
+          reason: null,
+          message: 'No hint came through. Nothing was spent - ask again anytime.',
+          state: pendingState,
+        }),
+      })),
     );
 
     assert.equal(result.ok, true);
-    assert.equal(result.value, 'anchovy');
+    assert.equal(result.value.effect, 'hint-unavailable');
+    assert.equal(result.value.state.hint, null);
   });
 });
 
-describe('api bake requests', () => {
+describe('session bake requests', () => {
   const stub = (handler) => async () => handler();
-  const answers = [
-    { question: 'h1', chosen: 'pepperoni' },
-    { question: 'h2', chosen: 'chilli' },
-  ];
+  const bakedState = (verdict) => ({
+    phase: 'baked',
+    layers: [
+      { ingredient: 'sauce', position: 0, source: 'base' },
+      { ingredient: 'mozzarella', position: 1, source: 'base' },
+      { ingredient: 'pepperoni', position: 2, source: 'answer' },
+      { ingredient: 'chilli', position: 3, source: 'answer' },
+    ],
+    questionIndex: 2,
+    answers: [
+      { question: 'h1', chosen: 'pepperoni' },
+      { question: 'h2', chosen: 'chilli' },
+    ],
+    sequence: 6,
+    verdict,
+    hint: null,
+    hintPending: null,
+  });
 
-  it('returns a validated verdict on success', async () => {
+  it('returns a validated verdict, nested in the state, on success', async () => {
     const verdict = sampleVerdict({ total: 2, correctCount: 2, score: 10, passMark: 10 });
-    const result = await requestVerdict(
-      '/api/orders/bake',
-      0,
-      answers,
-      stub(() => ({ ok: true, status: 200, json: async () => ({ verdict }) })),
+    const result = await postBake(
+      '/api/sessions',
+      's1',
+      stub(() => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          requestId: 'r1',
+          sessionId: 's1',
+          status: 'accepted',
+          effect: 'baked',
+          reason: null,
+          message: 'Out of the oven.',
+          state: bakedState(verdict),
+        }),
+      })),
     );
 
     assert.equal(result.ok, true);
-    assert.deepEqual(result.value, verdict);
+    assert.deepEqual(result.value.state.verdict, verdict);
   });
 
   it('reports a timeout distinctly from an HTTP failure', async () => {
-    const timedOut = await requestVerdict('/api/orders/bake', 0, answers, async () => {
+    const timedOut = await postBake('/api/sessions', 's1', async () => {
       const error = new Error('aborted');
       error.name = 'AbortError';
       throw error;
     });
-    const failed = await requestVerdict(
-      '/api/orders/bake',
-      0,
-      answers,
+    const failed = await postBake(
+      '/api/sessions',
+      's1',
       stub(() => ({ ok: false, status: 500, json: async () => ({}) })),
     );
 
@@ -270,12 +355,23 @@ describe('api bake requests', () => {
     assert.equal(failed.failure.kind, 'http');
   });
 
-  it('rejects a verdict body missing a required field', async () => {
-    const result = await requestVerdict(
-      '/api/orders/bake',
-      0,
-      answers,
-      stub(() => ({ ok: true, status: 200, json: async () => ({ verdict: { passed: true } }) })),
+  it('rejects a state body missing a required field', async () => {
+    const result = await postBake(
+      '/api/sessions',
+      's1',
+      stub(() => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          requestId: 'r1',
+          sessionId: 's1',
+          status: 'accepted',
+          effect: 'baked',
+          reason: null,
+          message: 'Out of the oven.',
+          state: { phase: 'baked' },
+        }),
+      })),
     );
 
     assert.equal(result.ok, false);
