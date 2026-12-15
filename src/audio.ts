@@ -13,7 +13,7 @@ const CHORDS = [
 
 const MELODY = [587.33, 659.25, 739.99, 659.25, 587.33, 493.88, 440, 493.88, 554.37, 659.25, 587.33, 554.37];
 const ARPEGGIO = [0, 1, 2, 1, 2, 1] as const;
-const BEAT_MS = 280;
+const BEAT_MS = 360;
 
 function contextOrNull(): AudioContext | null {
   if (typeof window === 'undefined' || typeof AudioContext === 'undefined') return null;
@@ -33,7 +33,7 @@ export function startKitchenMusic(): void {
 
   kitchenGain = context.createGain();
   kitchenGain.gain.setValueAtTime(0.0001, context.currentTime);
-  kitchenGain.gain.exponentialRampToValueAtTime(0.18, context.currentTime + 1.2);
+  kitchenGain.gain.exponentialRampToValueAtTime(0.09, context.currentTime + 1.2);
   kitchenGain.connect(context.destination);
   musicBeat = 0;
   void context.resume();

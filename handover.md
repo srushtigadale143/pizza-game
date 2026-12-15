@@ -1,7 +1,9 @@
 # Handover: academy game (Week 5 release)
 
-Updated 2026-12-12 for the completed Section 2 implementation. This is a
-final-source handover, not a claim that a release image has been built.
+Updated 2026-12-15 with the Azure ZIP deployment, automatic backups and isolated
+restore verification. The Section 2 implementation was completed on 2026-12-12.
+The local Podman workflow below remains separate; Azure deployment does not
+claim that a final local release image has been built.
 See [evidence-index.md](./evidence-index.md#section-2--game-design--showcase-criteria)
 for learner feedback, verification, and remaining limitations.
 
@@ -11,7 +13,7 @@ for learner feedback, verification, and remaining limitations.
 
 Lay the base by hand (sauce, then cheese), then answer four questions from the daily customer, who describes each topping rather than naming it. Bake once all four are answered — or earlier, which the oven refuses until the order is complete. Each correct answer earns five points; 3/4 is 15/20 and 4/4 is 20/20. One hint is available per order attempt; it reveals an answer but does not reduce points.
 
-One customer is selected deterministically from the local calendar date; the five existing customers rotate daily. A non-perfect bake shows the score and missed answers, but no story. Every result, including 20/20, has exactly one **Try again** button below the score to start a fresh session with the same customer. Only 4/4 unlocks the customer's full-screen, three-scene SVG story with one narrator and generated music. A perfect bake first shows a gold-accented score dashboard, a short fanfare, and brief confetti (disabled with reduced motion). **View the video** opens and plays the story; it never opens automatically, including on reload. Reloading does not repeat the celebration and resumes a retry in progress even after an earlier perfect score. Narration uses browser speech synthesis, so its voice varies by browser/OS. Soft Italian-style plucked music plays during order-building, and enabled button clicks have a short pop; the music fades when baking starts. The next different customer arrives tomorrow, but today's order can be replayed after any result. Character and daily completion metadata are local to the browser, not account-protected or synced across devices.
+One customer is selected deterministically from the local calendar date; the five existing customers rotate daily. A non-perfect bake shows the score and missed answers, but no story. Every result, including 20/20, has exactly one **Try again** button below the score to start a fresh session with the same customer. Only 4/4 unlocks the customer's full-screen, three-scene SVG story with one narrator and generated music. A perfect bake first shows a gold-accented score dashboard, a short fanfare, and brief confetti (disabled with reduced motion). **View the video** opens and plays the story; it never opens automatically, including on reload. Reloading does not repeat the celebration and resumes a retry in progress even after an earlier perfect score. Narration uses browser speech synthesis, so its voice varies by browser/OS. A slower, quieter Italian-style plucked loop plays during order-building, and enabled button clicks have a short pop; the music fades when baking starts. The next different customer arrives tomorrow, but today's order can be replayed after any result. Character and daily completion metadata are local to the browser, not account-protected or synced across devices.
 
 ## 2. Architecture
 
@@ -106,7 +108,9 @@ Do not use the legacy `npm start` Node server with this session-backed frontend.
 
 ## 5. Simulated hint modes and limitations
 
-`SimulatedHintAdapter` stands in for a live model. Mode is set process-wide via `GET /api/fault/<mode>`:
+`SimulatedHintAdapter` stands in for a live model. In the `Development` environment,
+mode is set process-wide via `GET /api/fault/<mode>`. The endpoint returns 404 in
+all other environments, including Production:
 
 | Mode | Behaviour | Player-visible result |
 |---|---|---|
@@ -118,7 +122,7 @@ Limitation: this is a scripted stand-in, not a live model — it always answers 
 
 ## 6. Identities
 
-- **Source commit**: this handover and implementation are included in the final commit above `4f89014` (`p3`). Use `git log -1 --format=%H` immediately after committing to identify it, and record that exact revision when releasing.
+- **Source commit**: record `git log -1 --format=%H` after committing the intended release. The Azure backup update was deployed from the working tree before committing; a matching source commit has not yet been recorded. Do not identify that deployed update by an earlier commit.
 - **Image tag and ID**: `pizza-game:<short-commit>` (e.g. `pizza-game:9d685a6` in the verification run) — built by `tools/dotnet-release.py pipeline`, recorded in `<workspace>/result.json`.
 - **Configuration revision**: the `Containerfile` and `tools/dotnet-release.py` as committed alongside the source commit above.
 - **Runtime image ID**: printed by `podman build` (`Successfully tagged localhost/pizza-game:<tag>`) and by `podman images`.
@@ -157,4 +161,198 @@ Both carry the same `sessionId`, `effect`/`reason`, and `message` the response a
 - **`dotnet-release.py`'s container-name hashing bug** (Python's randomised `hash()` producing a different container name per invocation) was found and fixed during this round — see commit history / `tools/dotnet-release.py`'s `container_name` docstring. No other known defects in the release workflow.
 - **No peer has run this handover yet.** *Follow-up: before relying on this document, have someone else follow §4 cold and record where they got stuck.*
 - **Solo demonstration remains pending.** The learner must perform it without AI narration; the live checks here do not substitute for that requirement.
-- **Final committed release remains pending.** Record the final source commit and real image/result identity after releasing this version; do not reuse the throwaway exercise's tag as its identity.
+- **Final committed release remains pending.** Record the source commit for the deployed Azure update. The local container submission separately needs its real image/result identity; do not reuse the throwaway exercise's tag.
+- **Dependency warnings remain unresolved.** The backup build and tests passed, but NuGet reported high-severity advisories for the existing transitive `System.Text.Json` 11.0.0 dependency. Remediation and revalidation remain follow-up work.
+- **Azure operations remain limited.** See section 12 for access-review, monitoring, scheduling and recovery limitations. The manual restore test is not a complete disaster-recovery drill.
+
+## 12. Azure deployment and backup handover
+
+### Deployment and resource inventory
+
+The operator deployed the game on 2026-12-14 and the daily-backup update on
+2026-12-15 using ZIP deployment to Linux App Service's built-in .NET 10 runtime.
+There is no Azure container image, ACR, K3s or AKS deployment.
+
+Subscription: `zne-ess2-n-test-sbc`. New application/storage resources are in
+`zne-ess2-n-11-tst-rsg`, North Europe.
+
+| New resource or configuration | Name / scope | Purpose |
+|---|---|---|
+| Linux Web App | `Pizza-Game-Dev` | API and browser assets, on the existing plan |
+| System-assigned managed identity | Attached to `Pizza-Game-Dev` | Passwordless Blob Storage access |
+| Storage account | `zneess2pizzabkp01`, StorageV2, Standard_LRS | Dedicated backup destination |
+| Private Blob container | `pizza-backups` | SQLite snapshot blobs |
+| Blob private endpoint | `pizza-backup-blob-pe` | Private storage access |
+| Private endpoint connection | `pizza-backup-blob-connection`, Approved | Connection to the storage account's `blob` service |
+| Endpoint network interface | Automatically managed by Azure, IP `10.95.203.126` | Private endpoint address; not a separate server |
+| DNS zone group | `default` on the private endpoint | Manages this account's record in the existing private DNS zone |
+| Private DNS A record | `zneess2pizzabkp01.privatelink.blob.core.windows.net` | Resolves to `10.95.203.126` |
+| Role assignment | Storage Blob Data Contributor on the `pizza-backups` container | App identity can read/write/delete blobs in this container only |
+| Storage lifecycle policy | `delete-daily-backups-after-14-days` | Deletes block blobs older than 14 days under `pizza-backups/daily/` only |
+
+Existing resources reused:
+
+- I1v2 plan `ZNEESS2N11Applinux-asp03` and ASE `zneess2n-ase00`.
+- VNet `zne-ess2-n-02-net-test-00-net` and approved nondelegated private endpoint
+  subnet `zne-ess2-n-02-net-test-00-pe-sub`, in `ZNE-ESS2-N-01-NET-RSG`.
+- Private DNS zone `privatelink.blob.core.windows.net`, already linked to that
+  VNet; only this backup account's record was added.
+
+No new resource group, App Service plan, ASE, VNet or private DNS zone was
+created. `Automation-API-Dev` was not replaced. The shared ASE subnet, its service
+endpoints, NSG, route table and company DNS server were not modified.
+
+### Runtime, identity and networking settings
+
+Game URL: <https://pizza-game-dev.zneess2n-ase00.appserviceenvironment.net/>.
+The `.scm` URL printed by deployment commands is the Kudu management site, not
+the game URL.
+
+| App setting / property | Value |
+|---|---|
+| Runtime | `DOTNETCORE|10.0` |
+| Startup command | `dotnet PizzaGame.Api.dll` |
+| Always On | Enabled |
+| `ASPNETCORE_ENVIRONMENT` | `Production` |
+| `PIZZA_WORKSPACE` | `/home/data` |
+| `PIZZA_MIGRATE` | `true` |
+| `Backups__Enabled` | `true` |
+| `Backups__ServiceUri` | `https://zneess2pizzabkp01.blob.core.windows.net` |
+| `Backups__Container` | `pizza-backups` |
+| `WEBSITE_DNS_SERVER` | `168.63.129.16` (approved app-only override) |
+
+The storage account has HTTPS-only access, minimum TLS 1.2, anonymous Blob access
+disabled and network default action `Deny`. A temporary laptop egress-IP rule
+used during the manual upload was subsequently removed. Automated uploads use
+the private endpoint and the app's system-assigned identity, not storage keys.
+
+The inherited company DNS server returned a public storage IP despite the
+private DNS record. After approval, the app-only DNS override resolved storage
+to the private endpoint. This changes all name resolution for this app; it can
+break corporate-only dependencies. Do not copy this override to other apps
+without approval. Removing it restores inherited DNS on restart.
+
+Keep SQLite hosting single-instance. Do not delete `/home/data/game.db` during
+deployment, and do not interpret App Service restart persistence as a backup.
+
+### Backup behavior and monitoring
+
+`PizzaGame.Api/Backups/DailyBackupService.cs` is opt-in and disabled by default
+in source. When enabled, it:
+
+1. Checks for `daily/game-yyyyMMdd.db` for the current UTC date.
+2. Uses SQLite's online backup API to include committed WAL data in an isolated
+   snapshot, then checks `PRAGMA integrity_check`.
+3. Uploads without overwriting an existing blob and removes the temporary file.
+4. Waits until UTC midnight after success; expected storage, credential, SQLite
+   and file failures are logged and retried within one hour.
+
+On restart, an existing same-day blob is retained. The task runs inside the
+game process, not an independent scheduler. Downtime delays backups; missed
+days cannot be reconstructed. Backup errors do not stop gameplay, so actively
+monitor them. No separate alerting has been configured.
+
+The storage lifecycle policy handles retention asynchronously after more than
+14 days since modification. The app does not delete old backups itself.
+The original manual blob `game-20261214T174627Z.db` is outside `daily/` and is
+not covered by this deletion rule. Soft-delete, versioning and immutable backup
+protection have not been verified or configured as part of this work.
+
+Useful read-only operator commands (PowerShell):
+
+```powershell
+az webapp log tail `
+  --resource-group "zne-ess2-n-11-tst-rsg" --name "Pizza-Game-Dev"
+
+az storage account management-policy show `
+  --resource-group "zne-ess2-n-11-tst-rsg" --account-name "zneess2pizzabkp01"
+```
+
+Expected log messages include `Database backup uploaded`, `already exists;
+leaving it unchanged`, or an explicit `Database backup ... failed` error.
+Stop log tail with Ctrl+C; this does not stop the app.
+
+### Redeployment
+
+1. Run `npm test` and the Core and API test projects. Build the frontend with
+   `npm run build` and publish the API with
+   `dotnet publish PizzaGame.Api/PizzaGame.Api.csproj -c Release -o <publish-directory>`.
+2. Copy `public/` and compiled `dist/` into that publish directory. ZIP its
+   contents, not its parent directory; `PizzaGame.Api.dll`, `public/index.html`
+   and `dist/app.js` must be at their expected paths inside the ZIP.
+3. Exclude local databases, snapshots, logs, credentials and unrelated source
+   files. Keep generated deployment packages out of git.
+4. Upload the prebuilt ZIP from the operator's Windows machine:
+
+```powershell
+az webapp deploy `
+  --resource-group "zne-ess2-n-11-tst-rsg" `
+  --name "Pizza-Game-Dev" `
+  --src-path "<path-to-prebuilt-zip>" `
+  --type zip
+```
+
+5. Verify `/health`, gameplay, persisted sessions and the backup log. The fault
+   route `/api/fault/clear` must return 404 in Production.
+
+The initial deployment CLI reported a startup timeout despite subsequent runtime
+logs showing a successful start of that exact deployment. Later deployments
+reported `RuntimeSuccessful`. Diagnose runtime logs and health before blindly
+redeploying. The production health release label remained `dev`; it is not a
+source revision. Record the committed revision and assign a release label in a
+future release.
+
+### Verification recorded on 2026-12-15
+
+Local checks:
+
+- Six API backup tests passed: committed WAL data, non-overwriting uploads,
+  missing-source rejection, cleanup/retry after upload errors, concurrent
+  uploads, hourly retries and UTC scheduling.
+- All 26 integrated HTTP/static/API checks passed against the published
+  Production app locally. Opt-in configuration and production fault-route
+  behavior were also checked.
+
+Operator-reported Azure checks:
+
+| Check | Observed result |
+|---|---|
+| Latest backup-code deployment | `RuntimeSuccessful`; deployment `708bc85f-9a41-4ac0-83ae-cb52ad95cf1d` |
+| Gameplay and retained sessions | Worked after deployment and app restart |
+| Fault controls | Production endpoint returned 404 |
+| Private DNS and HTTPS | Normal hostname resolved/connected to `10.95.203.126` |
+| First automatic upload | `daily/game-20261215.db`, 53,248 bytes, logged at `2026-12-15T06:09:15Z` |
+| Restart safety | Existing daily blob left unchanged |
+| Lifecycle policy | Enabled, 14-day deletion scoped to `pizza-backups/daily/` |
+| Downloaded snapshot | Integrity `ok`, 2 sessions, 18 events |
+| Isolated API restore | Health returned the `restore-test` identity and an existing session loaded successfully |
+| Cleanup | Isolated process stopped and temporary database/WAL/SHM files removed |
+
+The future midnight run and actual 14-day expiry have not yet been observed in
+Azure; scheduling was tested locally and retention was verified as configured.
+
+### Recovery procedure and limits
+
+For a repeatable restore check:
+
+1. Download a selected daily blob using an authorized identity through the
+   approved storage network path. Never expose identity headers, tokens or keys.
+2. Run `PRAGMA integrity_check` on the downloaded copy, not the live database.
+3. Copy it into a separate temporary workspace. Start the published API with
+   `--workspace <isolated-directory> --urls http://127.0.0.1:0`,
+   `--Backups:Enabled false`, `--migrate false`, `--release restore-test` and
+   `PIZZA_MIGRATE=false` for that test process.
+4. Use its logged random localhost port to check `/health` and load a known
+   session from the restored database. Do not direct users to the test process.
+5. Stop only that test process and remove only its temporary files, including
+   SQLite WAL/SHM companions.
+
+This verifies one snapshot's readability and a retained-session API load. It
+does not establish recovery-time objectives, validate every gameplay path after
+restore, or prove recovery after losing the ASE/storage account.
+
+For a real live restore, schedule downtime, stop writers, preserve the current
+database and its WAL/SHM files, and restore using a compatible schema/application
+version. Do not overwrite a running SQLite database or automatically roll its
+schema backward. A full live recovery runbook, access-policy review, backup
+alerts and dependency vulnerability remediation remain outstanding.

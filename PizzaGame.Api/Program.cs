@@ -13,10 +13,13 @@
  */
 
 using System.Text.Json;
+using Azure.Identity;
+using Azure.Storage.Blobs;
 using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.FileProviders;
 using PizzaGame.Api.Data;
+using PizzaGame.Api.Backups;
 using PizzaGame.Api.Faults;
 using PizzaGame.Api.GameData;
 using PizzaGame.Api.Hints;
@@ -53,6 +56,28 @@ builder.Services.AddSingleton<FaultSwitchboard>();
 builder.Services.AddSingleton<TicketRotation>();
 builder.Services.AddScoped<ActionLog>();
 builder.Services.AddScoped<SessionService>();
+
+if (builder.Configuration.GetValue<bool>("Backups:Enabled"))
+{
+    var serviceUri = builder.Configuration["Backups:ServiceUri"];
+    if (!Uri.TryCreate(serviceUri, UriKind.Absolute, out var uri) ||
+        uri.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(uri.Query) ||
+        !string.IsNullOrEmpty(uri.UserInfo) || uri.AbsolutePath != "/")
+    {
+        throw new InvalidOperationException("Backups:ServiceUri must be an HTTPS Blob service URL without credentials.");
+    }
+
+    var containerName = builder.Configuration["Backups:Container"];
+    if (string.IsNullOrWhiteSpace(containerName))
+    {
+        throw new InvalidOperationException("Backups:Container is required when backups are enabled.");
+    }
+
+    var container = new BlobServiceClient(uri, new ManagedIdentityCredential(ManagedIdentityId.SystemAssigned))
+        .GetBlobContainerClient(containerName);
+    builder.Services.AddHostedService(services => new DailyBackupService(
+        dbPath, container, TimeProvider.System, services.GetRequiredService<ILogger<DailyBackupService>>()));
+}
 
 var app = builder.Build();
 
@@ -249,15 +274,18 @@ app.MapGet("/api/events", async (string? run, GameDbContext db, CancellationToke
 
 // ------------------------------------------------------------------ faults
 
-app.MapGet("/api/fault/{mode}", (string mode, FaultSwitchboard faults) =>
+if (app.Environment.IsDevelopment())
 {
-    if (!faults.TryApply(mode))
+    app.MapGet("/api/fault/{mode}", (string mode, FaultSwitchboard faults) =>
     {
-        return Results.Json(new { error = $"unknown fault \"{mode}\"" }, GameJsonOptions.Default, statusCode: 400);
-    }
+        if (!faults.TryApply(mode))
+        {
+            return Results.Json(new { error = $"unknown fault \"{mode}\"" }, GameJsonOptions.Default, statusCode: 400);
+        }
 
-    return Results.Json(faults.Describe(), GameJsonOptions.Default);
-});
+        return Results.Json(faults.Describe(), GameJsonOptions.Default);
+    });
+}
 
 // ------------------------------------------------------------------ static
 

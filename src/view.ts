@@ -123,7 +123,7 @@ export function connect(handles: ViewHandles): Shell {
     ) {
       startKitchenMusic();
     }
-  });
+  }, { capture: true });
 
   requireElement('reload-top').addEventListener('click', handles.onRetryLoad);
   requireElement('try-again').addEventListener('click', handles.onRetryDailyOrder);

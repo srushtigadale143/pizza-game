@@ -39,7 +39,7 @@ different launch methods. Do not delete the database to restart an attempt.
 | **Scoring** | **+5** for a right answer, **0** for a wrong one. Computed by the server. |
 | **Outcome** | **PASS only at 20/20.** Anything less is a FAIL. |
 | **Daily story** | One customer per local calendar day. A perfect 4/4 unlocks a full-screen narrated scene with original generated music. |
-| **Sound** | Lively Italian folk-dance music with a mandolin-like plucked sound starts after the first interaction; enabled button clicks get a short pop. Baking fades the kitchen loop; a perfect bake adds a short celebratory fanfare. |
+| **Sound** | A gentle, slower Italian-style plucked loop starts after the first interaction; enabled button clicks get a short pop. Baking fades the quieter kitchen loop; a perfect bake adds a short celebratory fanfare. |
 
 Four questions at five points each means 3/4 is 15/20 and 4/4 is 20/20. A
 non-perfect bake shows missed answers. Every bake lets you retry the same daily order.
@@ -215,7 +215,8 @@ reload shows the error in the banner and leaves the pizza on the bench, still
 playable. The same is true of a failed hint or a failed bake: the order is
 never lost, and both can simply be tried again.
 
-To demonstrate the integrated hint, bake and collector fallback paths:
+To demonstrate the integrated hint, bake and collector fallback paths, run
+the API in the `Development` environment:
 
 ```
 curl http://127.0.0.1:5199/api/fault/hint-success
@@ -226,7 +227,8 @@ curl http://127.0.0.1:5199/api/fault/collector
 curl http://127.0.0.1:5199/api/fault/clear
 ```
 
-Modes are process-wide; clear faults after a demonstration. Legacy Node-host
+The fault-control endpoint returns 404 outside `Development`, including in
+Production. Modes are process-wide; clear faults after a demonstration. Legacy Node-host
 reference faults are not supported by the current API.
 
 ---
@@ -259,14 +261,68 @@ The older Node-host `events.log.jsonl` evidence is preserved in
 
 ---
 
+## Automatic Azure database backups
+
+Backups are disabled by default in source and enabled in the deployed Azure app.
+To enable them in App Service, set
+`Backups__Enabled=true`, `Backups__ServiceUri=https://<account>.blob.core.windows.net`,
+and `Backups__Container=pizza-backups`. The app uses its system-assigned managed
+identity, requiring `Storage Blob Data Contributor` on the container and an
+approved network/DNS path to storage. No storage keys or public backup endpoint
+are used.
+
+With Always On enabled, the task backs up immediately if today's UTC blob is
+missing, then at UTC midnight while the app runs. It retries storage, credential,
+SQLite and file failures within one hour and logs errors. Downtime delays the
+task; it does not recreate missed days. SQLite's online backup API includes
+committed WAL data and verifies snapshot integrity before uploading.
+`daily/game-yyyyMMdd.db` is never overwritten, including after restarts or
+concurrent uploads. Temporary snapshots are removed after each attempt.
+
+The deployed storage account has Azure Blob lifecycle deletion after 14 days,
+scoped to `pizza-backups/daily/`; retention is not implemented by the app.
+Deletion is asynchronous, not an exact 14-day deadline. A new deployment to
+another storage account needs its own lifecycle policy.
+Keep SQLite deployments single-instance and verify a downloaded backup with
+an isolated restore before relying on recovery. Backup failure does not stop
+gameplay, so monitor the `Database backup` logs.
+
+Run `dotnet test PizzaGame.Api.Tests/PizzaGame.Api.Tests.csproj` for the backup
+snapshot and upload regression tests.
+
+## Azure deployment
+
+The game was deployed on 2026-12-14 and updated with automatic backups on
+2026-12-15. It uses ZIP deployment to Linux App Service's built-in .NET 10
+runtime, not a Podman image, ACR, or Kubernetes.
+
+- App: `Pizza-Game-Dev`, in resource group `zne-ess2-n-11-tst-rsg`,
+  subscription `zne-ess2-n-test-sbc`, North Europe.
+- Game: <https://pizza-game-dev.zneess2n-ase00.appserviceenvironment.net/>.
+  The `.scm` hostname is for deployment management, not gameplay.
+- Existing I1v2 plan: `ZNEESS2N11Applinux-asp03`; existing ASE: `zneess2n-ase00`.
+- Startup: `dotnet PizzaGame.Api.dll`; retained database: `/home/data/game.db`.
+- Dedicated backup storage: `zneess2pizzabkp01`, container `pizza-backups`,
+  accessed through the `pizza-backup-blob-pe` private endpoint.
+
+The operator verified gameplay, session persistence across restarts, a 404 from
+the production fault-control endpoint, automatic backup upload, same-day backup
+preservation after restart, and an isolated restore. The restored copy passed
+SQLite integrity checks, started a separate localhost API, and loaded a retained
+session without replacing the live database.
+
+For resources, settings, redeployment, recovery and outstanding limitations,
+see [Azure deployment and backup handover](./handover.md#12-azure-deployment-and-backup-handover).
+
 ## Local release
 
-Local scope only; nothing has been published as part of the Section 2 wrap-up.
-Use the .NET/Podman workflow in [handover.md](./handover.md#9-restore-commands)
+The Section 2 wrap-up on 2026-12-12 was local-only; Azure deployment happened
+afterward, as described above. For the separate local container-release workflow,
+use the .NET/Podman workflow in [handover.md](./handover.md#9-restore-commands)
 and [tools/dotnet-release.py](./tools/dotnet-release.py), not the legacy Node packer.
-The previously recorded recovery exercise used a throwaway workspace; the final
-source is included in the final commit; its release image identity still needs
-to be recorded before submission.
+The previously recorded recovery exercise used a throwaway workspace. Its image
+does not identify the current Azure deployment; the local release image identity
+and the source commit for the Azure backup update still need to be recorded.
 
 ---
 
